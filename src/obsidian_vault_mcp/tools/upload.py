@@ -33,6 +33,7 @@ from ..audit import build_audit_record, should_audit_operation, snapshot_path, w
 from ..serialization import dumps
 from ..vault import write_file_from_path_atomic
 from ..write_events import fire_write
+from ..write_guards import WriteRejected, has_write_guards, run_write_guards
 from .write import _validate_binary_target
 
 logger = logging.getLogger(__name__)
@@ -344,6 +345,16 @@ def _commit(
                 "upload_id": upload_id,
                 "path": metadata["path"],
             }, 409
+
+        if has_write_guards():
+            # Guards see the bytes that would land, as for vault_write_binary. Read only
+            # when a guard is registered, so the stock server never loads the upload.
+            try:
+                run_write_guards(
+                    "updated" if resolved.exists() else "created", metadata["path"], staged_path.read_bytes()
+                )
+            except WriteRejected as e:
+                return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
 
         is_new, size = write_file_from_path_atomic(
             metadata["path"],

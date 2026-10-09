@@ -29,7 +29,8 @@ from starlette.responses import JSONResponse
 from starlette.testclient import TestClient
 
 from obsidian_vault_mcp import auth as auth_module
-from obsidian_vault_mcp import config, extensions, server, write_events
+from obsidian_vault_mcp import config, extensions, server, write_events, write_guards
+from obsidian_vault_mcp.write_guards import WriteRejected
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
 SECRET_TOKEN = "bearer-token-for-tests"
@@ -329,6 +330,46 @@ def test_refused_grant_is_not_audited(upload_env):
                   headers={"Content-Type": "image/png"})
 
     assert not upload_env.exists() or upload_env.read_text(encoding="utf-8") == ""
+
+
+def test_commit_consults_write_guards_with_the_staged_bytes(vault_dir):
+    seen = []
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(lambda op, path, content: seen.append((op, path, content)))
+    try:
+        grant = request_url(path="scan.png")
+        response = client().post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+    finally:
+        write_guards._write_guards.clear()
+
+    assert response.status_code == 201, response.text
+    assert seen == [("created", "scan.png", PNG)]
+
+
+def test_guard_refusal_writes_nothing_fires_nothing_and_does_not_burn_the_url(vault_dir):
+    events = []
+    write_events.register_write_listener(lambda op, paths: events.append((op, paths)))
+
+    def guard(op, path, content):
+        raise WriteRejected({"reason": "no scans"})
+
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(guard)
+    grant = request_url(path="scan.png")
+    c = client()
+    try:
+        refused = c.post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+    finally:
+        write_guards._write_guards.clear()
+    assert not (vault_dir / "scan.png").exists()
+    assert events == []
+    retried = c.post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+
+    assert refused.status_code == 403, refused.text
+    body = refused.json()
+    assert body["rejected"] is True and body["reason"] == "no scans" and body["path"] == "scan.png"
+    assert retried.status_code == 201, retried.text
+    assert events == [("created", ["scan.png"])]
 
 
 # --- The stale sweep only removes upload dirs ------------------------------------------------
