@@ -4,8 +4,9 @@ import logging
 
 from ..links import update_links_for_move
 from ..serialization import dumps
-from ..vault import check_move, list_directory, move_path, delete_path
+from ..vault import check_move, list_directory, move_path, delete_path, read_file
 from ..write_events import fire_write
+from ..write_guards import WriteRejected, _guard_write, _has_write_guards, _with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,20 @@ def vault_list(
         return dumps({"error": str(e)})
 
 
+def _moved_content(source: str, destination: str):
+    """The text a move carries, for the write guards, when either end is a .md file; else None.
+
+    Judged by both ends: renaming notes.txt to notes.md lands a note as surely as a write does.
+    """
+    if not (source.lower().endswith(".md") or destination.lower().endswith(".md")):
+        return None
+    try:
+        content, _ = read_file(source)
+        return content
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
 def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run: bool = False) -> str:
     """Move or rename a file or directory within the vault.
 
@@ -58,10 +73,14 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
                 "dry_run": True,
                 "links": update_links_for_move(source, destination, dry_run=True),
             })
+        warnings = []
+        if _has_write_guards():  # skips the extra validation and the source read when unguarded
+            check_move(source, destination, create_dirs)  # validate before any guard sees the path
+            warnings = _guard_write(destination, _moved_content(source, destination), operation="moved", source=source).warnings
         moved = move_path(source, destination, create_dirs=create_dirs)
         if moved:
             fire_write("moved", [source, destination])
-        result = {"source": source, "destination": destination, "moved": moved}
+        result = _with_warnings({"source": source, "destination": destination, "moved": moved}, warnings)
 
         if moved:
             summary = update_links_for_move(source, destination)
@@ -69,6 +88,8 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
             if summary["files_updated"]:
                 fire_write("updated", summary["files"])
         return dumps(result)
+    except WriteRejected as e:
+        return dumps({**e.response(destination), "source": source, "destination": destination, "moved": False})
     except ValueError as e:
         return dumps({"error": str(e), "source": source, "destination": destination})
     except Exception as e:
@@ -85,10 +106,13 @@ def vault_delete(path: str, confirm: bool = False) -> str:
         })
 
     try:
+        warnings = _guard_write(path, operation="deleted").warnings
         deleted = delete_path(path)
         if deleted:
             fire_write("deleted", [path])
-        return dumps({"path": path, "deleted": deleted})
+        return dumps(_with_warnings({"path": path, "deleted": deleted}, warnings))
+    except WriteRejected as e:
+        return dumps({**e.response(path), "deleted": False})
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:

@@ -15,6 +15,7 @@ from ..models import normalize_edit_aliases
 from ..serialization import dumps
 from ..vault import resolve_vault_path, read_file, write_bytes_atomic, write_file_atomic
 from ..write_events import fire_write
+from ..write_guards import WriteRejected, _guard_write, _raced_create, _with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -69,17 +70,24 @@ def vault_write(
                     "created": False,
                 })
 
+        warnings, may_overwrite = _guard_write(path, content, overwrite=overwrite)
         try:
-            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=overwrite)
+            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=may_overwrite)
         except FileExistsError:
             return dumps({
-                "error": f"File already exists: {path}. Set overwrite=true to replace it.",
+                "error": (
+                    f"File already exists: {path}. Set overwrite=true to replace it."
+                    if not overwrite
+                    else _raced_create(path)
+                ),
                 "path": path,
                 "created": False,
             })
 
         fire_write("created" if is_new else "updated", [path])
-        return dumps({"path": path, "created": is_new, "size": size})
+        return dumps(_with_warnings({"path": path, "created": is_new, "size": size}, warnings))
+    except WriteRejected as e:
+        return dumps({**e.response(path), "created": False})
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:
@@ -165,10 +173,16 @@ def vault_write_binary(
                 "media_type": media_type,
             })
 
-        is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=overwrite)
+        warnings, may_overwrite = _guard_write(path, decoded, overwrite=overwrite)
+        try:
+            is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=may_overwrite)
+        except FileExistsError:
+            return dumps({"error": _raced_create(path), "path": path, "media_type": media_type})
 
         fire_write("created" if is_new else "updated", [path])
-        return dumps({"path": path, "created": is_new, "size": size, "media_type": media_type})
+        return dumps(_with_warnings({"path": path, "created": is_new, "size": size, "media_type": media_type}, warnings))
+    except WriteRejected as e:
+        return dumps({**e.response(path), "media_type": media_type})
     except ValueError as e:
         return dumps({"error": str(e), "path": path, "media_type": media_type})
     except Exception as e:
@@ -438,7 +452,9 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
         size = len(content.encode("utf-8"))
 
         changed = content != original_content
+        warnings = []
         if changed:
+            warnings = _guard_write(path, content, operation="updated").warnings
             write_file_atomic(path, content, create_dirs=False)
             fire_write("updated", [path])
 
@@ -448,7 +464,16 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
         result["edits_applied"] = len(edits)
         result["replacements"] = replacements
         result["size"] = size
-        return dumps(result)
+        return dumps(_with_warnings(result, warnings))
+    except WriteRejected as e:
+        return dumps({
+            **e.response(path),
+            "changed": False,
+            "dry_run": False,
+            "diff": "",
+            "edits_applied": 0,
+            "size": 0,
+        })
     except ValueError as e:
         return dumps({
             "error": str(e),
@@ -507,18 +532,39 @@ def vault_append(
             new_content = existing_content
 
         changed = new_content != existing_content
+        warnings = []
         if changed:
-            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs)
-            fire_write("created" if created else "updated", [path])
+            operation = "created" if created else "updated"
+            warnings, may_overwrite = _guard_write(path, new_content, operation=operation)
+            try:
+                _, size = write_file_atomic(path, new_content, create_dirs=create_dirs, overwrite=may_overwrite)
+            except FileExistsError:
+                return dumps({
+                    "error": _raced_create(path),
+                    "path": path,
+                    "changed": False,
+                    "created": False,
+                    "appended": False,
+                    "size": 0,
+                })
+            fire_write(operation, [path])
         else:
             size = len(existing_content.encode("utf-8"))
 
-        return dumps({
+        return dumps(_with_warnings({
             "path": path,
             "changed": changed,
             "created": created,
             "appended": not created and changed,
             "size": size,
+        }, warnings))
+    except WriteRejected as e:
+        return dumps({
+            **e.response(path),
+            "changed": False,
+            "created": False,
+            "appended": False,
+            "size": 0,
         })
     except ValueError as e:
         return dumps({
@@ -557,9 +603,12 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
                 post.metadata[key] = value
 
             new_content = frontmatter.dumps(post)
+            warnings = _guard_write(file_path, new_content, operation="updated").warnings
             write_file_atomic(file_path, new_content, create_dirs=False)
 
-            results.append({"path": file_path, "updated": True})
+            results.append(_with_warnings({"path": file_path, "updated": True}, warnings))
+        except WriteRejected as e:
+            results.append({**e.response(file_path), "updated": False})
         except FileNotFoundError:
             results.append({"path": file_path, "updated": False, "error": "File not found"})
         except ValueError as e:

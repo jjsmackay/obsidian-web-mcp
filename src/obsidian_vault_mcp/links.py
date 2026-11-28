@@ -30,6 +30,7 @@ from urllib.parse import quote, unquote
 from . import config
 from .tools.write import _unified_diff
 from .vault import resolve_vault_read_path, write_file_atomic
+from .write_guards import WriteRejected, _guard_write
 
 logger = logging.getLogger(__name__)
 
@@ -396,7 +397,14 @@ def update_links_for_move(source: str, destination: str, *, dry_run: bool = Fals
                 summary["diffs"][new_rel] = _unified_diff(new_rel, content, new_content)
             else:
                 try:
+                    warnings = _guard_write(rel, new_content, operation="updated").warnings
                     write_file_atomic(rel, new_content, create_dirs=False)
+                    if warnings:
+                        summary.setdefault("warnings", {})[new_rel] = warnings
+                except WriteRejected as e:
+                    # A guard's refusal costs that file's rewrite, like any failed write.
+                    summary["failed"].append(e.response(rel))
+                    continue
                 except Exception as e:
                     # One bad file costs one file, not the rest of the pass.
                     logger.error(f"update_links_for_move: write failed for {rel}: {e}")

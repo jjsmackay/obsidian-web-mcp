@@ -573,6 +573,23 @@ Two things worth knowing:
   side, `fire_write(operation, paths)`, is public so an extension that writes on its own path
   can join the same stream. Use it for a provenance-aware commit, an audit log, or a webhook;
   a listener's exception is logged and swallowed.
+- **Write guards can veto a mutation before it lands.** A listener can only react; a guard
+  runs first. `write_guards.register_write_guard(cb)` calls `cb(intent)` from every core write
+  path (the six tools above, binary writes, canvas, a move's link rewrites, signed-upload
+  commits) before anything touches disk. `intent` is a frozen `WriteIntent` with `operation`
+  (`"created"`/`"updated"`/`"moved"`/`"deleted"`), `path` (canonical: symlinks resolved),
+  `content` (the full resulting text or bytes; an upload's staged file as a `Path`; `None` for
+  a delete) and `source` (a move's canonical source). Return `None` to approve, a list of
+  strings to approve with `warnings` in the tool's response, or raise `WriteRejected(payload)`
+  to refuse: the tool returns its error shape with `"rejected": true` and the payload, writes
+  nothing and fires no event. A guard **fails closed**: any other exception or return value
+  refuses, and a coroutine function is refused at registration. It is a veto, not a transform;
+  core always writes the content it computed. Dry runs do not consult guards. An extension
+  that writes on its own path gates it with `run_write_guards(WriteIntent(...))`, passing a
+  canonical path; after an approved `"created"` it should place the file create-only, so a
+  concurrent writer's file is never replaced. Paths are canonical as far as symlinks go; on a
+  case-insensitive filesystem a path rule should compare casefolded. Use it for a
+  frontmatter schema check, a protected-path rule, or a secrets scan.
 - **Content extractors fill the read side.** `content_extractors.register_content_extractor(cb)`
   lets an extension supply text for a file the host can't read itself, such as OCR for a
   scanned PDF or a screenshot. `cb(relative_path, path) -> str | None` receives the path the
