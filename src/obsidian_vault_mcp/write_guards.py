@@ -8,35 +8,18 @@ with zero guards the tools do no extra work and the stock server's behaviour is 
 
 A guard receives one frozen ``WriteIntent`` and answers in one of three ways::
 
-    from obsidian_vault_mcp.write_guards import WriteRejected, register_write_guard
-
-    def overlaps(path, root="Templates"):
-        # Whole components, either way round: a directory move names only the directory.
-        return path is not None and (path == root or path.startswith(root + "/") or root.startswith(path + "/"))
-
     def guard(intent):
-        if overlaps(intent.path) or overlaps(intent.source):
-            raise WriteRejected("Templates/ is read-only")        # refuse
+        if intent.path == "Templates" or intent.path.startswith("Templates/"):
+            raise WriteRejected("Templates/ is read-only")    # refuse
         if isinstance(intent.content, str) and "status:" not in intent.content:
-            return ["status missing"]                              # approve, with warnings
-        return None                                                # approve
+            return ["status missing"]                          # approve, with warnings
+        return None                                            # approve
 
     register_write_guard(guard)
 
-It is a veto, never a transform: the intent is frozen, and core writes the content it
-computed itself, never anything read back from the guard.
-
-Unlike a listener, a guard FAILS CLOSED. Any exception other than ``WriteRejected`` also
-refuses the write, as does any return value other than ``None`` or a ``list[str]``: a
-guard that crashes, or returns ``False`` meaning "no", has not approved anything. A
-coroutine function is refused at registration, because an un-awaited coroutine would
-approve every write.
-
-A rejected write returns the tool's usual error shape with ``"rejected": true`` and the
-``WriteRejected`` payload merged in. Warnings, from an approval or from guards consulted
-before a refusal, appear under ``"warnings"`` only when there are any. Guards are consulted
-once per file; a batch reports per file. Guards run synchronously in the request path, so
-keep them cheap. Dry runs do not consult guards.
+It is a veto, never a transform: core writes the content it computed itself. Unlike a
+listener, a guard FAILS CLOSED: any other exception or return value refuses the write, and
+a coroutine function is refused at registration. See the README for the response shapes.
 """
 
 import inspect
@@ -173,11 +156,12 @@ def guard_write(
     if not _write_guards:
         return []
     resolved = resolve_vault_path(path)
-    exists = resolved.exists()
-    if (exists and not overwrite) or (operation == "deleted" and not exists):
-        return []
-    if operation is None:
-        operation = "updated" if exists else "created"
+    if operation is None or operation == "deleted" or not overwrite:
+        exists = resolved.exists()
+        if (exists and not overwrite) or (operation == "deleted" and not exists):
+            return []
+        if operation is None:
+            operation = "updated" if exists else "created"
     canonical_source = _canonical(resolve_vault_path(source)) if source is not None else None
     return run_write_guards(WriteIntent(operation, _canonical(resolved), content, canonical_source))
 

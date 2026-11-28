@@ -478,3 +478,30 @@ def test_returning_false_refuses_the_write(vault_dir):
         write_guards._write_guards.clear()
     assert resp["rejected"] is True
     assert not (vault_dir / "w.md").exists()
+
+
+# --- coverage: no write path skips the guards ---
+
+def test_every_function_that_writes_the_vault_consults_the_guards():
+    """A new writer that forgets guard_write would silently break fail-closed; catch it here."""
+    import ast
+    from pathlib import Path as _Path
+
+    import obsidian_vault_mcp
+
+    primitives = {"write_file_atomic", "write_bytes_atomic", "write_file_from_path_atomic", "move_path", "delete_path"}
+    root = _Path(obsidian_vault_mcp.__file__).parent
+    unguarded = []
+    for file in root.rglob("*.py"):
+        if file.name == "vault.py":  # where the primitives live
+            continue
+        for fn in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            called = {
+                n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", None)
+                for n in ast.walk(fn) if isinstance(n, ast.Call)
+            }
+            if called & primitives and "guard_write" not in called:
+                unguarded.append(f"{file.relative_to(root)}:{fn.name}")
+    assert unguarded == []

@@ -71,7 +71,7 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
                 "links": update_links_for_move(source, destination, dry_run=True),
             })
         warnings = []
-        if has_write_guards():
+        if has_write_guards():  # skips the extra validation and the source read when unguarded
             check_move(source, destination, create_dirs)  # validate before any guard sees the path
             warnings = guard_write(destination, _moved_content(source), operation="moved", source=source)
         moved = move_path(source, destination, create_dirs=create_dirs)

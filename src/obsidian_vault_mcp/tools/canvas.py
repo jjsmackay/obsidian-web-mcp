@@ -90,6 +90,21 @@ def vault_canvas_read(path: str) -> str:
         return dumps({"error": str(e), "path": path})
 
 
+def _save_canvas(path: str, canvas: dict, key: str, item: dict) -> str:
+    """Write the canvas through the guards and report the added node or edge."""
+    body = _canvas_body(canvas)
+    warnings = guard_write(path, body)
+    is_new, size = write_file_atomic(path, body, create_dirs=True)
+    return dumps(with_warnings({
+        "path": path,
+        "created": is_new,
+        "size": size,
+        key: item,
+        "nodes": canvas["nodes"],
+        "edges": canvas["edges"],
+    }, warnings))
+
+
 def vault_canvas_add_node(path: str, node: dict) -> str:
     """Append a node to a ``.canvas`` file, creating the file when it is missing."""
     try:
@@ -103,17 +118,7 @@ def vault_canvas_add_node(path: str, node: dict) -> str:
             return dumps({"error": f"Node id already exists: {node_id}", "path": path})
 
         canvas["nodes"].append(node)
-        body = _canvas_body(canvas)
-        warnings = guard_write(path, body)
-        is_new, size = write_file_atomic(path, body, create_dirs=True)
-        return dumps(with_warnings({
-            "path": path,
-            "created": is_new,
-            "size": size,
-            "node": node,
-            "nodes": canvas["nodes"],
-            "edges": canvas["edges"],
-        }, warnings))
+        return _save_canvas(path, canvas, "node", node)
     except WriteRejected as e:
         return dumps(e.response(path))
     except ValueError as e:
@@ -143,17 +148,7 @@ def vault_canvas_add_edge(path: str, edge: dict) -> str:
             return dumps({"error": f"Edge id already exists: {edge_id}", "path": path})
 
         canvas["edges"].append(edge)
-        body = _canvas_body(canvas)
-        warnings = guard_write(path, body)
-        is_new, size = write_file_atomic(path, body, create_dirs=True)
-        return dumps(with_warnings({
-            "path": path,
-            "created": is_new,
-            "size": size,
-            "edge": edge,
-            "nodes": canvas["nodes"],
-            "edges": canvas["edges"],
-        }, warnings))
+        return _save_canvas(path, canvas, "edge", edge)
     except WriteRejected as e:
         return dumps(e.response(path))
     except ValueError as e:
