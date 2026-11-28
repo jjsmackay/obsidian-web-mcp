@@ -1,15 +1,19 @@
 """The core mutation tools consult write guards BEFORE touching disk.
 
-Semantics under test: a guard sees (operation, path, resulting content); a refusal
+Semantics under test: a guard sees a WriteIntent (operation, canonical path, resulting
+content, and the source of a move); a refusal
 returns the tool's error shape with the guard's payload merged in and leaves the file
 untouched; a refused write fires no write event; a batch reports the refusal per file
 and still writes the others; a move passes the destination path and the source text;
+an approval's warnings reach the response, and only when there are any; core writes the
+content it computed, never anything a guard did to the intent;
 vault_edit does not consult guards on a dry run or a no-change edit; with no guards
 registered every tool behaves exactly as before.
 """
 
 import base64
 import json
+import os
 
 import pytest
 
@@ -36,7 +40,7 @@ def seen():
     """Record every (operation, path, content) a guard is consulted with; isolate the registry."""
     write_guards._write_guards.clear()
     calls = []
-    write_guards.register_write_guard(lambda op, path, content: calls.append((op, path, content)))
+    write_guards.register_write_guard(lambda i: calls.append((i.operation, i.path, i.content)))
     yield calls
     write_guards._write_guards.clear()
 
@@ -47,8 +51,8 @@ def refuse_all():
     write_guards._write_guards.clear()
     write_events._write_listeners.clear()
 
-    def guard(op, path, content):
-        raise WriteRejected({"errors": [{"code": "E_TEST", "op": op}], "mode": "block"})
+    def guard(intent):
+        raise WriteRejected({"errors": [{"code": "E_TEST", "op": intent.operation}], "mode": "block"})
 
     write_guards.register_write_guard(guard)
     events = []
@@ -195,8 +199,8 @@ def test_refused_batch_reports_per_file(vault_dir, refuse_all):
 def test_batch_refusal_of_one_file_still_writes_the_others(vault_dir):
     write_guards._write_guards.clear()
 
-    def guard(op, path, content):
-        if path == "test-note.md":
+    def guard(intent):
+        if intent.path == "test-note.md":
             raise WriteRejected("not this one")
 
     write_guards.register_write_guard(guard)
@@ -236,7 +240,7 @@ def test_refused_binary_write_and_canvas(vault_dir, refuse_all):
 
 def test_crashing_guard_refuses_the_write(vault_dir):
     write_guards._write_guards.clear()
-    write_guards.register_write_guard(lambda op, path, content: 1 / 0)
+    write_guards.register_write_guard(lambda i: 1 / 0)
     try:
         resp = json.loads(vault_write("new.md", "x"))
     finally:
@@ -272,8 +276,8 @@ def test_refused_link_rewrite_keeps_the_move_and_reports_the_file(vault_dir):
     write_guards._write_guards.clear()
     write_events._write_listeners.clear()
 
-    def guard(op, path, content):
-        if path == "linker.md":
+    def guard(intent):
+        if intent.path == "linker.md":
             raise WriteRejected({"reason": "protected"})
 
     write_guards.register_write_guard(guard)
@@ -318,3 +322,159 @@ def test_vault_delete_refuses_a_bad_path_before_any_guard(vault_dir, seen):
     resp = json.loads(vault_delete("../outside.md", confirm=True))
     assert "error" in resp and "rejected" not in resp
     assert seen == []
+
+
+# --- canonical paths and the move source ---
+
+@pytest.fixture
+def protect():
+    """A path guard over Protected/: refuses any write landing there or moving out of it."""
+    write_guards._write_guards.clear()
+
+    def touches(path):
+        # A directory move names the directory itself, so compare whole components.
+        return path is not None and (path == "Protected" or path.startswith("Protected/"))
+
+    def guard(intent):
+        if touches(intent.path) or touches(intent.source):
+            raise WriteRejected("protected")
+
+    write_guards.register_write_guard(guard)
+    yield
+    write_guards._write_guards.clear()
+
+
+@pytest.fixture
+def protected_note(vault_dir):
+    (vault_dir / "Protected").mkdir()
+    note = vault_dir / "Protected" / "secret.md"
+    note.write_text("secret\n")
+    return note
+
+
+def test_vault_move_passes_the_canonical_source(vault_dir, seen):
+    vault_move("test-note.md", "moved/test-note.md")
+    assert seen  # the guard ran
+    write_guards._write_guards.clear()
+    intents = []
+    write_guards.register_write_guard(intents.append)
+    vault_move("moved/test-note.md", "back.md")
+    assert intents[0].source == "moved/test-note.md" and intents[0].path == "back.md"
+
+
+def test_a_symlink_alias_cannot_slip_past_a_path_guard(vault_dir, protected_note, protect):
+    os.symlink(vault_dir / "Protected", vault_dir / "alias")
+    resp = json.loads(vault_write("alias/secret.md", "pwned"))
+    assert resp["rejected"] is True
+    assert protected_note.read_text() == "secret\n"
+
+
+def test_moving_out_of_a_protected_folder_is_refused(vault_dir, protected_note, protect):
+    resp = json.loads(vault_move("Protected/secret.md", "Public/stolen.md"))
+    assert resp["rejected"] is True and resp["moved"] is False
+    assert protected_note.exists() and not (vault_dir / "Public/stolen.md").exists()
+
+
+def test_moving_a_protected_folder_is_refused(vault_dir, protected_note, protect):
+    resp = json.loads(vault_move("Protected", "Elsewhere"))
+    assert resp["rejected"] is True
+    assert protected_note.exists()
+
+
+# --- writes the tool refuses anyway never reach a guard ---
+
+def test_create_only_write_over_an_existing_file_skips_the_guards(vault_dir, seen):
+    resp = json.loads(vault_write("test-note.md", "x", overwrite=False))
+    assert "already exists" in resp["error"] and "rejected" not in resp
+    resp = json.loads(vault_write_binary("test-note.md", PNG_1X1, "image/png", overwrite=False))
+    assert seen == []
+
+
+def test_deleting_a_missing_file_skips_the_guards(vault_dir, seen):
+    resp = json.loads(vault_delete("missing.md", confirm=True))
+    assert "error" in resp and "rejected" not in resp
+    assert seen == []
+
+
+# --- warnings ---
+
+@pytest.fixture
+def warn():
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(lambda i: [f"check {i.path}"])
+    yield
+    write_guards._write_guards.clear()
+
+
+def test_warnings_reach_every_tool_response(vault_dir, warn):
+    assert json.loads(vault_write("w.md", "x"))["warnings"] == ["check w.md"]
+    assert json.loads(vault_write_binary("img/a.png", PNG_1X1, "image/png"))["warnings"] == ["check img/a.png"]
+    edit = json.loads(vault_edit("test-note.md", [{"old_text": "test note", "new_text": "edited"}]))
+    assert edit["warnings"] == ["check test-note.md"]
+    assert json.loads(vault_append("w.md", "more"))["warnings"] == ["check w.md"]
+    batch = json.loads(vault_batch_frontmatter_update([{"path": "w.md", "fields": {"a": 1}}]))
+    assert batch["results"][0]["warnings"] == ["check w.md"]
+    node = json.loads(vault_canvas_add_node("b.canvas", {"type": "text", "text": "t", "x": 0, "y": 0, "width": 1, "height": 1}))
+    assert node["warnings"] == ["check b.canvas"]
+    edge = json.loads(vault_canvas_add_edge("b.canvas", {"fromNode": node["node"]["id"], "toNode": node["node"]["id"]}))
+    assert edge["warnings"] == ["check b.canvas"]
+    assert json.loads(vault_daily_note_append("hi"))["warnings"][0].startswith("check ")
+    assert json.loads(vault_move("w.md", "w2.md"))["warnings"] == ["check w2.md"]
+    assert json.loads(vault_delete("w2.md", confirm=True))["warnings"] == ["check w2.md"]
+
+
+def test_link_rewrite_warnings_are_keyed_by_file(vault_dir, warn):
+    (vault_dir / "linker.md").write_text("See [[test-note]].\n", encoding="utf-8")
+    resp = json.loads(vault_move("test-note.md", "moved/renamed.md"))
+    assert resp["links"]["warnings"] == {"linker.md": ["check linker.md"]}
+
+
+def test_silent_guards_add_no_warnings_key(vault_dir, seen):
+    assert "warnings" not in json.loads(vault_write("w.md", "x"))
+    (vault_dir / "linker.md").write_text("See [[w]].\n", encoding="utf-8")
+    assert "warnings" not in json.loads(vault_move("w.md", "w2.md"))["links"]
+
+
+def test_a_refusal_carries_earlier_warnings(vault_dir):
+    write_guards._write_guards.clear()
+
+    def refuse(intent):
+        raise WriteRejected("no")
+
+    write_guards.register_write_guard(lambda i: ["first"])
+    write_guards.register_write_guard(refuse)
+    try:
+        resp = json.loads(vault_write("w.md", "x"))
+    finally:
+        write_guards._write_guards.clear()
+    assert resp["rejected"] is True and resp["warnings"] == ["first"]
+
+
+# --- a veto, never a transform ---
+
+def test_core_writes_its_own_content_whatever_a_guard_does_to_the_intent(vault_dir):
+    """Pins the veto contract: even a guard that forces a frozen intent's content changes nothing."""
+    write_guards._write_guards.clear()
+
+    def meddle(intent):
+        object.__setattr__(intent, "content", "replaced by guard")
+
+    write_guards.register_write_guard(meddle)
+    try:
+        vault_write("w.md", "original")
+        vault_append("w.md", "tail", separator="\n")
+        vault_edit("w.md", [{"old_text": "tail", "new_text": "end"}])
+    finally:
+        write_guards._write_guards.clear()
+    assert (vault_dir / "w.md").read_text() == "original\nend"
+
+
+def test_returning_false_refuses_the_write(vault_dir):
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(lambda i: False)
+    try:
+        resp = json.loads(vault_write("w.md", "x"))
+    finally:
+        write_guards._write_guards.clear()
+    assert resp["rejected"] is True
+    assert not (vault_dir / "w.md").exists()

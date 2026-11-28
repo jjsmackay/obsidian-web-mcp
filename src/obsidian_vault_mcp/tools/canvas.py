@@ -13,7 +13,7 @@ import string
 
 from ..serialization import dumps
 from ..vault import read_file, resolve_vault_path, write_file_atomic
-from ..write_guards import WriteRejected, guard_write, run_write_guards
+from ..write_guards import WriteRejected, guard_write, with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -104,16 +104,16 @@ def vault_canvas_add_node(path: str, node: dict) -> str:
 
         canvas["nodes"].append(node)
         body = _canvas_body(canvas)
-        guard_write(path, body)
+        warnings = guard_write(path, body)
         is_new, size = write_file_atomic(path, body, create_dirs=True)
-        return dumps({
+        return dumps(with_warnings({
             "path": path,
             "created": is_new,
             "size": size,
             "node": node,
             "nodes": canvas["nodes"],
             "edges": canvas["edges"],
-        })
+        }, warnings))
     except WriteRejected as e:
         return dumps(e.response(path))
     except ValueError as e:
@@ -144,16 +144,16 @@ def vault_canvas_add_edge(path: str, edge: dict) -> str:
 
         canvas["edges"].append(edge)
         body = _canvas_body(canvas)
-        run_write_guards("updated", path, body)
+        warnings = guard_write(path, body)
         is_new, size = write_file_atomic(path, body, create_dirs=True)
-        return dumps({
+        return dumps(with_warnings({
             "path": path,
             "created": is_new,
             "size": size,
             "edge": edge,
             "nodes": canvas["nodes"],
             "edges": canvas["edges"],
-        })
+        }, warnings))
     except WriteRejected as e:
         return dumps(e.response(path))
     except ValueError as e:

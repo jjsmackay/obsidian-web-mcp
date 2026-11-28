@@ -1,14 +1,18 @@
-"""Tests for the write-guard seam (register_write_guard + run_write_guards + WriteRejected).
+"""Tests for the write-guard seam (register_write_guard + run_write_guards + guard_write).
 
 The pre-write counterpart of the write-event seam: a process-global registry that is a
-true no-op with zero guards, consults guards in registration order, lets a guard refuse
-by raising WriteRejected, and FAILS CLOSED when a guard crashes.
+true no-op with zero guards, consults guards in registration order with one frozen
+WriteIntent, lets a guard refuse by raising WriteRejected or approve with warnings by
+returning a list of strings, and FAILS CLOSED on anything else.
 """
+
+import dataclasses
+import os
 
 import pytest
 
 from obsidian_vault_mcp import write_guards
-from obsidian_vault_mcp.write_guards import WriteRejected
+from obsidian_vault_mcp.write_guards import WriteIntent, WriteRejected
 
 
 @pytest.fixture(autouse=True)
@@ -21,54 +25,125 @@ def _clear_guards():
 
 def test_run_with_no_guards_is_a_noop():
     assert not write_guards.has_write_guards()
-    write_guards.run_write_guards("created", "a.md", "body")  # must not raise
+    assert write_guards.run_write_guards(WriteIntent("created", "a.md", "body")) == []
 
 
-def test_guard_receives_operation_path_and_content():
+def test_guard_receives_the_intent():
     seen = []
-    write_guards.register_write_guard(lambda op, path, content: seen.append((op, path, content)))
+    write_guards.register_write_guard(seen.append)
+    intent = WriteIntent("moved", "b.md", "text", source="a.md")
 
-    write_guards.run_write_guards("updated", "note.md", "new text")
+    write_guards.run_write_guards(intent)
 
     assert write_guards.has_write_guards()
-    assert seen == [("updated", "note.md", "new text")]
+    assert seen == [intent]
 
 
 def test_guards_run_in_registration_order_and_first_refusal_wins():
     order = []
 
-    def first(op, path, content):
+    def first(intent):
         order.append("first")
 
-    def second(op, path, content):
+    def second(intent):
         order.append("second")
         raise WriteRejected({"errors": ["nope"]})
 
-    def third(op, path, content):
+    def third(intent):
         order.append("third")
 
     for g in (first, second, third):
         write_guards.register_write_guard(g)
 
     with pytest.raises(WriteRejected) as exc:
-        write_guards.run_write_guards("created", "x.md", "")
+        write_guards.run_write_guards(WriteIntent("created", "x.md", ""))
 
     assert order == ["first", "second"]
     assert exc.value.payload == {"errors": ["nope"]}
 
 
+def test_warnings_are_collected_in_order():
+    write_guards.register_write_guard(lambda i: ["one"])
+    write_guards.register_write_guard(lambda i: None)
+    write_guards.register_write_guard(lambda i: ["two", "three"])
+
+    assert write_guards.run_write_guards(WriteIntent("created", "x.md", "")) == ["one", "two", "three"]
+
+
+def test_refusal_carries_warnings_from_earlier_guards():
+    def refuse(intent):
+        raise WriteRejected({"errors": ["bad"]})
+
+    write_guards.register_write_guard(lambda i: ["earlier"])
+    write_guards.register_write_guard(refuse)
+
+    with pytest.raises(WriteRejected) as exc:
+        write_guards.run_write_guards(WriteIntent("created", "x.md", ""))
+
+    assert exc.value.warnings == ["earlier"]
+    assert exc.value.response("x.md")["warnings"] == ["earlier"]
+
+
 def test_crashing_guard_fails_closed(caplog):
-    def broken(op, path, content):
+    def broken(intent):
         raise RuntimeError("boom")
 
+    write_guards.register_write_guard(lambda i: ["kept"])
     write_guards.register_write_guard(broken)
 
     with pytest.raises(WriteRejected) as exc:
-        write_guards.run_write_guards("created", "x.md", "")
+        write_guards.run_write_guards(WriteIntent("created", "x.md", ""))
 
     assert exc.value.payload == {"reason": "write guard failed: RuntimeError"}
+    assert exc.value.warnings == ["kept"]
     assert isinstance(exc.value.__cause__, RuntimeError)
-    assert "boom" in caplog.text
+    assert "broken" in caplog.text
+
+
+@pytest.mark.parametrize("returned", [False, True, 0, "no", {"warnings": ["x"]}, ["ok", 1], ("a",)])
+def test_any_other_return_value_refuses(returned):
+    write_guards.register_write_guard(lambda i: returned)
+
+    with pytest.raises(WriteRejected) as exc:
+        write_guards.run_write_guards(WriteIntent("created", "x.md", ""))
+
+    assert exc.value.payload["reason"].startswith("write guard failed: returned ")
+
+
+def test_coroutine_function_is_refused_at_registration():
+    async def guard(intent):
+        return None
+
+    class AsyncCallable:
+        async def __call__(self, intent):
+            return None
+
+    for g in (guard, AsyncCallable()):
+        with pytest.raises(TypeError, match="synchronous"):
+            write_guards.register_write_guard(g)
+    assert not write_guards.has_write_guards()
+
+
+def test_a_coroutine_returned_anyway_refuses_without_leaking(recwarn):
+    async def inner():
+        return None
+
+    write_guards.register_write_guard(lambda i: inner())
+
+    with pytest.raises(WriteRejected):
+        write_guards.run_write_guards(WriteIntent("created", "x.md", ""))
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+def test_non_callable_is_refused_at_registration():
+    with pytest.raises(TypeError):
+        write_guards.register_write_guard("not a guard")
+
+
+def test_intent_is_frozen():
+    intent = WriteIntent("updated", "a.md", "text")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        intent.content = "other"
 
 
 def test_rejected_response_shape():
@@ -82,8 +157,61 @@ def test_rejected_response_shape():
     }
 
 
+def test_payload_cannot_override_core_keys():
+    exc = WriteRejected({"path": "elsewhere.md", "rejected": False, "error": "fine", "extra": 1})
+    response = exc.response("a.md")
+    assert response["path"] == "a.md" and response["rejected"] is True
+    assert response["error"] == "write rejected by guard" and response["extra"] == 1
+
+
 def test_rejected_accepts_a_plain_reason():
     exc = WriteRejected("protected note")
     assert str(exc) == "protected note"
     assert exc.response("a.md")["reason"] == "protected note"
     assert WriteRejected().payload == {}
+    assert "warnings" not in WriteRejected().response("a.md")
+
+
+# --- guard_write: canonical paths and pre-checks ---
+
+@pytest.fixture
+def seen(vault_dir):
+    calls = []
+    write_guards.register_write_guard(calls.append)
+    return calls
+
+
+def test_guard_write_with_no_guards_touches_nothing(vault_dir):
+    # A path that would fail validation proves no resolution happens with zero guards.
+    assert write_guards.guard_write(".hidden/x.md", "text") == []
+
+
+def test_guard_write_infers_created_and_updated(vault_dir, seen):
+    write_guards.guard_write("new.md", "a")
+    write_guards.guard_write("test-note.md", "b")
+    assert [(i.operation, i.path) for i in seen] == [("created", "new.md"), ("updated", "test-note.md")]
+
+
+def test_guard_write_canonicalises_paths(vault_dir, seen):
+    (vault_dir / "Protected").mkdir()
+    (vault_dir / "Protected" / "secret.md").write_text("x")
+    os.symlink(vault_dir / "Protected", vault_dir / "alias")
+
+    write_guards.guard_write("alias/secret.md", "y")
+    write_guards.guard_write("Protected//secret.md", "y")
+    write_guards.guard_write("b.md", None, operation="moved", source="alias/secret.md")
+
+    assert [i.path for i in seen] == ["Protected/secret.md", "Protected/secret.md", "b.md"]
+    assert seen[2].source == "Protected/secret.md"
+
+
+def test_guard_write_skips_writes_the_tool_will_refuse(vault_dir, seen):
+    assert write_guards.guard_write("test-note.md", "x", overwrite=False) == []
+    assert write_guards.guard_write("missing.md", operation="deleted") == []
+    assert seen == []
+
+
+def test_guard_write_still_validates_the_path(vault_dir, seen):
+    with pytest.raises(ValueError):
+        write_guards.guard_write("../outside.md", "x")
+    assert seen == []

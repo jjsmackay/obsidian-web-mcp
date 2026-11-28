@@ -33,7 +33,7 @@ from ..audit import build_audit_record, should_audit_operation, snapshot_path, w
 from ..serialization import dumps
 from ..vault import write_file_from_path_atomic
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, guard_write, has_write_guards
+from ..write_guards import WriteRejected, guard_write, with_warnings
 from .write import _validate_binary_target
 
 logger = logging.getLogger(__name__)
@@ -346,13 +346,12 @@ def _commit(
                 "path": metadata["path"],
             }, 409
 
-        if has_write_guards():
-            # Guards see the bytes that would land, as for vault_write_binary. Read only
-            # when a guard is registered, so the stock server never loads the upload.
-            try:
-                guard_write(metadata["path"], staged_path.read_bytes())
-            except WriteRejected as e:
-                return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
+        # Guards get the staged file's Path, not its bytes: an upload can run to
+        # VAULT_UPLOAD_MAX_BYTES and this path exists to avoid holding it in memory.
+        try:
+            warnings = guard_write(metadata["path"], staged_path)
+        except WriteRejected as e:
+            return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
 
         is_new, size = write_file_from_path_atomic(
             metadata["path"],
@@ -364,14 +363,14 @@ def _commit(
         metadata["size"] = size
         metadata["sha256"] = sha256
         _write_json_atomic(metadata_path, metadata)
-        return {
+        return with_warnings({
             "upload_id": upload_id,
             "path": metadata["path"],
             "created": is_new,
             "size": size,
             "media_type": media_type,
             "sha256": sha256,
-        }, 201 if is_new else 200
+        }, warnings), 201 if is_new else 200
     except FileExistsError as e:
         return {"error": str(e), "upload_id": upload_id, "path": metadata.get("path")}, 409
     except ValueError as e:

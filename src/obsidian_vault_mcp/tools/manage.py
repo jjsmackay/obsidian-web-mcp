@@ -4,9 +4,9 @@ import logging
 
 from ..links import update_links_for_move
 from ..serialization import dumps
-from ..vault import check_move, list_directory, move_path, delete_path, read_file, resolve_vault_path
+from ..vault import check_move, list_directory, move_path, delete_path, read_file
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, has_write_guards, run_write_guards
+from ..write_guards import WriteRejected, guard_write, has_write_guards, with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +70,14 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
                 "dry_run": True,
                 "links": update_links_for_move(source, destination, dry_run=True),
             })
+        warnings = []
         if has_write_guards():
             check_move(source, destination, create_dirs)  # validate before any guard sees the path
-            run_write_guards("moved", destination, _moved_content(source))
+            warnings = guard_write(destination, _moved_content(source), operation="moved", source=source)
         moved = move_path(source, destination, create_dirs=create_dirs)
         if moved:
             fire_write("moved", [source, destination])
-        result = {"source": source, "destination": destination, "moved": moved}
+        result = with_warnings({"source": source, "destination": destination, "moved": moved}, warnings)
 
         if moved:
             summary = update_links_for_move(source, destination)
@@ -102,13 +103,11 @@ def vault_delete(path: str, confirm: bool = False) -> str:
         })
 
     try:
-        if has_write_guards():
-            resolve_vault_path(path)  # validate before any guard sees the path
-            run_write_guards("deleted", path, None)
+        warnings = guard_write(path, operation="deleted")
         deleted = delete_path(path)
         if deleted:
             fire_write("deleted", [path])
-        return dumps({"path": path, "deleted": deleted})
+        return dumps(with_warnings({"path": path, "deleted": deleted}, warnings))
     except WriteRejected as e:
         return dumps({**e.response(path), "deleted": False})
     except ValueError as e:

@@ -332,10 +332,16 @@ def test_refused_grant_is_not_audited(upload_env):
     assert not upload_env.exists() or upload_env.read_text(encoding="utf-8") == ""
 
 
-def test_commit_consults_write_guards_with_the_staged_bytes(vault_dir):
+def test_commit_consults_write_guards_with_the_staged_file(vault_dir):
+    """The guard gets the staged file's Path, readable during the call, not the bytes in memory."""
     seen = []
     write_guards._write_guards.clear()
-    write_guards.register_write_guard(lambda op, path, content: seen.append((op, path, content)))
+
+    def guard(intent):
+        seen.append((intent.operation, intent.path, intent.content.read_bytes()))
+        assert not intent.content.is_relative_to(vault_dir)
+
+    write_guards.register_write_guard(guard)
     try:
         grant = request_url(path="scan.png")
         response = client().post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
@@ -344,13 +350,28 @@ def test_commit_consults_write_guards_with_the_staged_bytes(vault_dir):
 
     assert response.status_code == 201, response.text
     assert seen == [("created", "scan.png", PNG)]
+    assert "warnings" not in response.json()
+
+
+def test_commit_carries_guard_warnings(vault_dir):
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(lambda i: ["large scan"])
+    try:
+        grant = request_url(path="scan.png")
+        response = client().post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+    finally:
+        write_guards._write_guards.clear()
+
+    assert response.status_code == 201, response.text
+    assert response.json()["warnings"] == ["large scan"]
 
 
 def test_guard_refusal_writes_nothing_fires_nothing_and_does_not_burn_the_url(vault_dir):
     events = []
     write_events.register_write_listener(lambda op, paths: events.append((op, paths)))
 
-    def guard(op, path, content):
+    def guard(intent):
+        op, path, content = intent.operation, intent.path, intent.content
         raise WriteRejected({"reason": "no scans"})
 
     write_guards._write_guards.clear()
