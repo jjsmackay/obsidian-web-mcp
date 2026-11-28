@@ -17,7 +17,7 @@ from obsidian_vault_mcp import write_events, write_guards
 from obsidian_vault_mcp.write_guards import WriteRejected
 from obsidian_vault_mcp.tools.canvas import vault_canvas_add_edge, vault_canvas_add_node
 from obsidian_vault_mcp.tools.daily import vault_daily_note_append
-from obsidian_vault_mcp.tools.manage import vault_move
+from obsidian_vault_mcp.tools.manage import vault_delete, vault_move
 from obsidian_vault_mcp.tools.write import (
     vault_append,
     vault_batch_frontmatter_update,
@@ -294,3 +294,27 @@ def test_refused_link_rewrite_keeps_the_move_and_reports_the_file(vault_dir):
     assert "linker.md" not in resp["links"]["files"]
     assert ("moved", ["test-note.md", "moved/renamed.md"]) in events
     assert not any(op == "updated" and "linker.md" in paths for op, paths in events)
+
+
+def test_vault_delete_passes_path_and_none(vault_dir, seen):
+    vault_delete("test-note.md", confirm=True)
+    assert seen == [("deleted", "test-note.md", None)]
+
+
+def test_unconfirmed_vault_delete_does_not_consult_guards(vault_dir, seen):
+    vault_delete("test-note.md")
+    assert seen == []
+
+
+def test_refused_vault_delete_leaves_file_in_place(vault_dir, refuse_all):
+    resp = json.loads(vault_delete("test-note.md", confirm=True))
+    _assert_rejected(resp, "deleted")
+    assert resp["deleted"] is False and resp["path"] == "test-note.md"
+    assert (vault_dir / "test-note.md").exists()
+    assert refuse_all == []
+
+
+def test_vault_delete_refuses_a_bad_path_before_any_guard(vault_dir, seen):
+    resp = json.loads(vault_delete("../outside.md", confirm=True))
+    assert "error" in resp and "rejected" not in resp
+    assert seen == []

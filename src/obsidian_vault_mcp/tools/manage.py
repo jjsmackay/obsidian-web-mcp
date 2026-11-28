@@ -4,7 +4,7 @@ import logging
 
 from ..links import update_links_for_move
 from ..serialization import dumps
-from ..vault import check_move, list_directory, move_path, delete_path, read_file
+from ..vault import check_move, list_directory, move_path, delete_path, read_file, resolve_vault_path
 from ..write_events import fire_write
 from ..write_guards import WriteRejected, has_write_guards, run_write_guards
 
@@ -102,10 +102,15 @@ def vault_delete(path: str, confirm: bool = False) -> str:
         })
 
     try:
+        if has_write_guards():
+            resolve_vault_path(path)  # validate before any guard sees the path
+            run_write_guards("deleted", path, None)
         deleted = delete_path(path)
         if deleted:
             fire_write("deleted", [path])
         return dumps({"path": path, "deleted": deleted})
+    except WriteRejected as e:
+        return dumps({**e.response(path), "deleted": False})
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:

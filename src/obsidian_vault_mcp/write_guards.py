@@ -14,13 +14,13 @@ mutation as an operation plus the content that would land::
     from obsidian_vault_mcp.write_guards import WriteRejected, register_write_guard
 
     def guard(operation: str, path: str, content) -> None:
-        # operation: "created" | "updated" | "moved"
+        # operation: "created" | "updated" | "moved" | "deleted"
         # path:      vault-relative path the write lands on (a move passes the
-        #            destination)
+        #            destination, a delete the path being deleted)
         # content:   the full resulting text for "created"/"updated" (bytes for a
-        #            binary write); the source file's text for a "moved" .md, else
-        #            None
-        if path.endswith(".md") and "status:" not in content:
+        #            binary write); the source file's text for a "moved" .md;
+        #            None for a delete and any other move
+        if isinstance(content, str) and path.endswith(".md") and "status:" not in content:
             raise WriteRejected({"errors": ["missing status"]})
 
     register_write_guard(guard)
