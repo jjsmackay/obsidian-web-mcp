@@ -483,7 +483,7 @@ def test_returning_false_refuses_the_write(vault_dir):
 # --- coverage: no write path skips the guards ---
 
 def test_every_function_that_writes_the_vault_consults_the_guards():
-    """A new writer that forgets guard_write would silently break fail-closed; catch it here."""
+    """A new writer that forgets _guard_write would silently break fail-closed; catch it here."""
     import ast
     from pathlib import Path as _Path
 
@@ -502,7 +502,7 @@ def test_every_function_that_writes_the_vault_consults_the_guards():
                 n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", None)
                 for n in ast.walk(fn) if isinstance(n, ast.Call)
             }
-            if called & primitives and "guard_write" not in called:
+            if called & primitives and "_guard_write" not in called:
                 unguarded.append(f"{file.relative_to(root)}:{fn.name}")
     assert unguarded == []
 

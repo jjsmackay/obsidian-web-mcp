@@ -1,4 +1,4 @@
-"""Tests for the write-guard seam (register_write_guard + run_write_guards + guard_write).
+"""Tests for the write-guard seam (register_write_guard + run_write_guards + _guard_write).
 
 The pre-write counterpart of the write-event seam: a process-global registry that is a
 true no-op with zero guards, consults guards in registration order with one frozen
@@ -24,7 +24,7 @@ def _clear_guards():
 
 
 def test_run_with_no_guards_is_a_noop():
-    assert not write_guards.has_write_guards()
+    assert not write_guards._has_write_guards()
     assert write_guards.run_write_guards(WriteIntent("created", "a.md", "body")) == []
 
 
@@ -35,7 +35,7 @@ def test_guard_receives_the_intent():
 
     write_guards.run_write_guards(intent)
 
-    assert write_guards.has_write_guards()
+    assert write_guards._has_write_guards()
     assert seen == [intent]
 
 
@@ -121,7 +121,7 @@ def test_coroutine_function_is_refused_at_registration():
     for g in (guard, AsyncCallable()):
         with pytest.raises(TypeError, match="synchronous"):
             write_guards.register_write_guard(g)
-    assert not write_guards.has_write_guards()
+    assert not write_guards._has_write_guards()
 
 
 def test_a_coroutine_returned_anyway_refuses_without_leaking(recwarn):
@@ -172,7 +172,7 @@ def test_rejected_accepts_a_plain_reason():
     assert "warnings" not in WriteRejected().response("a.md")
 
 
-# --- guard_write: canonical paths and pre-checks ---
+# --- _guard_write: canonical paths and pre-checks ---
 
 @pytest.fixture
 def seen(vault_dir):
@@ -183,12 +183,12 @@ def seen(vault_dir):
 
 def test_guard_write_with_no_guards_touches_nothing(vault_dir):
     # A path that would fail validation proves no resolution happens with zero guards.
-    assert write_guards.guard_write(".hidden/x.md", "text") == ([], True)
+    assert write_guards._guard_write(".hidden/x.md", "text") == ([], True)
 
 
 def test_guard_write_infers_created_and_updated(vault_dir, seen):
-    write_guards.guard_write("new.md", "a")
-    write_guards.guard_write("test-note.md", "b")
+    write_guards._guard_write("new.md", "a")
+    write_guards._guard_write("test-note.md", "b")
     assert [(i.operation, i.path) for i in seen] == [("created", "new.md"), ("updated", "test-note.md")]
 
 
@@ -197,31 +197,31 @@ def test_guard_write_canonicalises_paths(vault_dir, seen):
     (vault_dir / "Protected" / "secret.md").write_text("x")
     os.symlink(vault_dir / "Protected", vault_dir / "alias")
 
-    write_guards.guard_write("alias/secret.md", "y")
-    write_guards.guard_write("Protected//secret.md", "y")
-    write_guards.guard_write("b.md", None, operation="moved", source="alias/secret.md")
+    write_guards._guard_write("alias/secret.md", "y")
+    write_guards._guard_write("Protected//secret.md", "y")
+    write_guards._guard_write("b.md", None, operation="moved", source="alias/secret.md")
 
     assert [i.path for i in seen] == ["Protected/secret.md", "Protected/secret.md", "b.md"]
     assert seen[2].source == "Protected/secret.md"
 
 
 def test_guard_write_skips_writes_the_tool_will_refuse(vault_dir, seen):
-    assert write_guards.guard_write("test-note.md", "x", overwrite=False) == ([], False)
-    assert write_guards.guard_write("missing.md", operation="deleted").warnings == []
+    assert write_guards._guard_write("test-note.md", "x", overwrite=False) == ([], False)
+    assert write_guards._guard_write("missing.md", operation="deleted").warnings == []
     assert seen == []
 
 
 def test_guard_write_still_validates_the_path(vault_dir, seen):
     with pytest.raises(ValueError):
-        write_guards.guard_write("../outside.md", "x")
+        write_guards._guard_write("../outside.md", "x")
     assert seen == []
 
 
 def test_an_approved_create_is_placed_create_only(vault_dir, seen):
     """So a file another writer puts there after the guard ran is never overwritten as a 'create'."""
-    assert write_guards.guard_write("new.md", "a").overwrite is False
-    assert write_guards.guard_write("test-note.md", "b").overwrite is True
-    assert write_guards.guard_write("new.md", "a", overwrite=False).overwrite is False
+    assert write_guards._guard_write("new.md", "a").overwrite is False
+    assert write_guards._guard_write("test-note.md", "b").overwrite is True
+    assert write_guards._guard_write("new.md", "a", overwrite=False).overwrite is False
 
 
 def test_unserialisable_payload_keys_are_dropped_alone(caplog):

@@ -13,7 +13,7 @@ import string
 
 from ..serialization import dumps
 from ..vault import read_file, resolve_vault_path, write_file_atomic
-from ..write_guards import WriteRejected, guard_write, raced_create, with_warnings
+from ..write_guards import WriteRejected, _guard_write, _raced_create, _with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -93,12 +93,12 @@ def vault_canvas_read(path: str) -> str:
 def _save_canvas(path: str, canvas: dict, key: str, item: dict) -> str:
     """Write the canvas through the guards and report the added node or edge."""
     body = _canvas_body(canvas)
-    warnings, may_overwrite = guard_write(path, body)
+    warnings, may_overwrite = _guard_write(path, body)
     try:
         is_new, size = write_file_atomic(path, body, create_dirs=True, overwrite=may_overwrite)
     except FileExistsError:
-        return dumps({"error": raced_create(path), "path": path})
-    return dumps(with_warnings({
+        return dumps({"error": _raced_create(path), "path": path})
+    return dumps(_with_warnings({
         "path": path,
         "created": is_new,
         "size": size,

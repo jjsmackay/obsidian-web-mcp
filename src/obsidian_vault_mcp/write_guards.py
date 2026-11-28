@@ -86,7 +86,7 @@ def _serialisable(payload: dict) -> dict:
     return kept
 
 
-def raced_create(path: str) -> str:
+def _raced_create(path: str) -> str:
     """The error for a create-only placement that lost to a concurrent writer."""
     return f"{path} was created by another write while this one was checked; retry it."
 
@@ -112,7 +112,7 @@ class WriteRejected(Exception):
         """The error response a tool returns for this rejection; core keys win over the payload."""
         result = {**self.payload, "error": str(self), "path": path, "rejected": True}
         result.pop("warnings", None)  # core owns the key: always list[str], present only when non-empty
-        return with_warnings(result, self.warnings)
+        return _with_warnings(result, self.warnings)
 
 
 def register_write_guard(callback) -> None:
@@ -128,7 +128,7 @@ def register_write_guard(callback) -> None:
     _write_guards.append(callback)
 
 
-def has_write_guards() -> bool:
+def _has_write_guards() -> bool:
     """True when at least one guard is registered."""
     return bool(_write_guards)
 
@@ -144,8 +144,9 @@ def run_write_guards(intent: WriteIntent) -> list[str]:
     """Consult every guard in registration order and return their warnings.
 
     Raises ``WriteRejected`` on the first refusal, carrying the warnings gathered so far.
-    Public so an extension that writes on its own path can gate those writes through the
-    same guards; ``guard_write`` builds the intent with canonical paths.
+    Public, like ``fire_write``, so an extension that writes on its own path can gate those
+    writes through the same guards. Pass canonical paths, and place an approved "created"
+    write create-only, as core does.
     """
     warnings: list[str] = []
     for guard in _write_guards:
@@ -171,21 +172,21 @@ def _canonical(resolved: Path) -> str:
     return resolved.relative_to(config.VAULT_PATH.resolve()).as_posix()
 
 
-class Approval(NamedTuple):
+class _Approval(NamedTuple):
     """What the guards allowed: their warnings, and how the write may place the file."""
 
     warnings: list[str]
     overwrite: bool
 
 
-def guard_write(
+def _guard_write(
     path: str,
     content=None,
     *,
     operation: str | None = None,
     source: str | None = None,
     overwrite: bool = True,
-) -> Approval:
+) -> _Approval:
     """Consult the guards for a write to ``path``.
 
     Paths are made canonical first. ``operation`` defaults to ``updated`` or ``created`` by
@@ -198,20 +199,20 @@ def guard_write(
     placed create-only, and that writer's file makes it fail rather than be overwritten.
     """
     if not _write_guards:
-        return Approval([], overwrite)
+        return _Approval([], overwrite)
     resolved = resolve_vault_path(path)
     if operation is None or operation == "deleted" or not overwrite:
         exists = resolved.exists()
         if (exists and not overwrite) or (operation == "deleted" and not exists):
-            return Approval([], overwrite)
+            return _Approval([], overwrite)
         if operation is None:
             operation = "updated" if exists else "created"
     canonical_source = _canonical(resolve_vault_path(source)) if source is not None else None
     warnings = run_write_guards(WriteIntent(operation, _canonical(resolved), content, canonical_source))
-    return Approval(warnings, overwrite and operation != "created")
+    return _Approval(warnings, overwrite and operation != "created")
 
 
-def with_warnings(result: dict, warnings: list) -> dict:
+def _with_warnings(result: dict, warnings: list) -> dict:
     """Add ``warnings`` to a tool response when there are any; otherwise leave it unchanged."""
     if warnings:
         result["warnings"] = warnings
