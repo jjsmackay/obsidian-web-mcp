@@ -530,8 +530,36 @@ def test_a_create_raced_by_another_writer_is_not_overwritten(vault_dir):
         write_guards._write_guards.clear()
     assert "retry" in resp["error"]
     assert (vault_dir / "raced.md").read_text() == "other writer\n"
-    assert "error" in appended and (vault_dir / "raced2.md").read_text() == "other writer\n"
-    assert "error" in node and (vault_dir / "raced.canvas").read_text() == "other writer\n"
+    assert "retry" in appended["error"] and (vault_dir / "raced2.md").read_text() == "other writer\n"
+    assert "retry" in node["error"] and (vault_dir / "raced.canvas").read_text() == "other writer\n"
+
+
+def test_a_raced_binary_create_says_retry(vault_dir):
+    def guard(intent):
+        if intent.operation == "created":
+            (vault_dir / intent.path).write_bytes(b"other")
+
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(guard)
+    try:
+        resp = json.loads(vault_write_binary("r.png", PNG_1X1, "image/png"))
+    finally:
+        write_guards._write_guards.clear()
+    assert "retry" in resp["error"] and (vault_dir / "r.png").read_bytes() == b"other"
+
+
+def test_guarded_creates_work_without_hardlinks(vault_dir, seen, monkeypatch):
+    """SMB, exFAT and FUSE mounts refuse os.link; a create-only placement must still work there."""
+    import errno as _errno
+
+    def no_link(*args, **kwargs):
+        raise OSError(_errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_link)
+    assert json.loads(vault_write("fresh.md", "hello"))["created"] is True
+    assert (vault_dir / "fresh.md").read_text() == "hello"
+    assert "already exists" in json.loads(vault_write("test-note.md", "x", overwrite=False))["error"]
+    assert not [p for p in vault_dir.iterdir() if p.suffix == ".tmp"]
 
 
 def test_renaming_to_md_shows_the_guard_the_content(vault_dir, seen):

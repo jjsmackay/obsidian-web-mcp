@@ -30,8 +30,8 @@ a coroutine function is refused at registration. See the README for the response
 import inspect
 import logging
 from dataclasses import dataclass
-from typing import NamedTuple
 from pathlib import Path
+from typing import NamedTuple
 
 from . import config
 from .serialization import dumps
@@ -69,6 +69,28 @@ class WriteIntent:
     source: str | None = None
 
 
+def _serialisable(payload: dict) -> dict:
+    """The payload minus any key whose value can't go in a JSON response.
+
+    An unserialisable value would turn a clean refusal into a crash, possibly after part of
+    the operation (a move, a batch) had landed.
+    """
+    kept = {}
+    for key, value in payload.items():
+        try:
+            dumps({key: value})
+        except (TypeError, ValueError):
+            logger.warning("Write guard payload key %r is not JSON-serialisable; dropped", key)
+            continue
+        kept[key] = value
+    return kept
+
+
+def raced_create(path: str) -> str:
+    """The error for a create-only placement that lost to a concurrent writer."""
+    return f"{path} was created by another write while this one was checked; retry it."
+
+
 class WriteRejected(Exception):
     """Raised by a write guard to refuse a mutation.
 
@@ -82,15 +104,9 @@ class WriteRejected(Exception):
             payload = {}
         elif not isinstance(payload, dict):
             payload = {"reason": str(payload)}
-        try:
-            dumps(payload)
-        except (TypeError, ValueError):
-            # The payload lands in a JSON response; one that can't be serialised would turn
-            # a clean refusal into a crash, possibly after part of the operation landed.
-            payload = {"reason": str(payload.get("reason") or "write rejected by guard")}
-        self.payload = payload
-        self.warnings = list(warnings or [])
-        super().__init__(payload.get("reason") or "write rejected by guard")
+        self.payload = _serialisable(payload)
+        self.warnings = [w for w in warnings or [] if isinstance(w, str)]
+        super().__init__(str(self.payload.get("reason") or "write rejected by guard"))
 
     def response(self, path: str) -> dict:
         """The error response a tool returns for this rejection; core keys win over the payload."""

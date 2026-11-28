@@ -224,10 +224,16 @@ def test_an_approved_create_is_placed_create_only(vault_dir, seen):
     assert write_guards.guard_write("new.md", "a", overwrite=False).overwrite is False
 
 
-def test_unserialisable_payload_falls_back_to_a_reason():
-    exc = WriteRejected({"errors": {"E1"}, "reason": "bad"})
-    assert exc.payload == {"reason": "bad"}
-    assert WriteRejected({"errors": object()}).payload == {"reason": "write rejected by guard"}
+def test_unserialisable_payload_keys_are_dropped_alone(caplog):
+    exc = WriteRejected({"errors": ["status missing"], "ctx": {"E1"}, "reason": "bad"})
+    assert exc.payload == {"errors": ["status missing"], "reason": "bad"}
+    assert "ctx" in caplog.text
+    assert WriteRejected({"errors": object()}).payload == {}
+
+
+def test_non_string_rejection_warnings_are_dropped():
+    exc = WriteRejected("no", warnings=["kept", object(), 3])
+    assert exc.warnings == ["kept"]
 
 
 def test_payload_warnings_key_is_owned_by_core():

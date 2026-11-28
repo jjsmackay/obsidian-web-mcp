@@ -15,7 +15,7 @@ from ..models import normalize_edit_aliases
 from ..serialization import dumps
 from ..vault import resolve_vault_path, read_file, write_bytes_atomic, write_file_atomic
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, guard_write, with_warnings
+from ..write_guards import WriteRejected, guard_write, raced_create, with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +70,15 @@ def vault_write(
                     "created": False,
                 })
 
-        warnings, placement = guard_write(path, content, overwrite=overwrite)
+        warnings, may_overwrite = guard_write(path, content, overwrite=overwrite)
         try:
-            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=placement)
+            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=may_overwrite)
         except FileExistsError:
             return dumps({
                 "error": (
                     f"File already exists: {path}. Set overwrite=true to replace it."
                     if not overwrite
-                    else f"{path} was created by another write while this one was checked; retry it."
+                    else raced_create(path)
                 ),
                 "path": path,
                 "created": False,
@@ -173,8 +173,11 @@ def vault_write_binary(
                 "media_type": media_type,
             })
 
-        warnings, placement = guard_write(path, decoded, overwrite=overwrite)
-        is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=placement)
+        warnings, may_overwrite = guard_write(path, decoded, overwrite=overwrite)
+        try:
+            is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=may_overwrite)
+        except FileExistsError:
+            return dumps({"error": raced_create(path), "path": path, "media_type": media_type})
 
         fire_write("created" if is_new else "updated", [path])
         return dumps(with_warnings({"path": path, "created": is_new, "size": size, "media_type": media_type}, warnings))
@@ -532,8 +535,18 @@ def vault_append(
         warnings = []
         if changed:
             operation = "created" if created else "updated"
-            warnings, placement = guard_write(path, new_content, operation=operation)
-            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs, overwrite=placement)
+            warnings, may_overwrite = guard_write(path, new_content, operation=operation)
+            try:
+                _, size = write_file_atomic(path, new_content, create_dirs=create_dirs, overwrite=may_overwrite)
+            except FileExistsError:
+                return dumps({
+                    "error": raced_create(path),
+                    "path": path,
+                    "changed": False,
+                    "created": False,
+                    "appended": False,
+                    "size": 0,
+                })
             fire_write(operation, [path])
         else:
             size = len(existing_content.encode("utf-8"))

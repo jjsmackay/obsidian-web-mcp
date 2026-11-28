@@ -1,5 +1,6 @@
 """Core filesystem operations for the Obsidian vault."""
 
+import errno
 import fnmatch
 import os
 import shutil
@@ -221,6 +222,10 @@ def write_file_from_path_atomic(
     return is_new, size
 
 
+# os.link errors meaning the filesystem has no hardlinks, not that the target exists.
+_NO_HARDLINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS})
+
+
 def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) -> bool:
     """Fill a temp file next to the target, then replace or no-clobber link it into place."""
     path = resolve_vault_path(relative_path)
@@ -240,7 +245,15 @@ def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) 
         else:
             # Atomic create: os.link fails if the target exists (no clobber, no race).
             try:
-                os.link(tmp_path, path)
+                try:
+                    os.link(tmp_path, path)
+                except OSError as e:
+                    if isinstance(e, FileExistsError) or e.errno not in _NO_HARDLINKS:
+                        raise
+                    # No hardlinks on this filesystem (SMB, exFAT, FUSE mounts): claim the
+                    # name exclusively, then replace the empty placeholder with the content.
+                    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    os.replace(tmp_path, path)
             except FileExistsError:
                 raise FileExistsError(f"File already exists: {relative_path}")
             finally:

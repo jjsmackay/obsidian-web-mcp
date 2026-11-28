@@ -33,7 +33,7 @@ from ..audit import build_audit_record, should_audit_operation, snapshot_path, w
 from ..serialization import dumps
 from ..vault import write_file_from_path_atomic
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, guard_write, with_warnings
+from ..write_guards import WriteRejected, guard_write, raced_create, with_warnings
 from .write import _validate_binary_target
 
 logger = logging.getLogger(__name__)
@@ -349,7 +349,7 @@ def _commit(
         # Guards get the staged file's Path, not its bytes: an upload can run to
         # VAULT_UPLOAD_MAX_BYTES and this path exists to avoid holding it in memory.
         try:
-            warnings, placement = guard_write(metadata["path"], staged_path, overwrite=metadata["overwrite"])
+            warnings, may_overwrite = guard_write(metadata["path"], staged_path, overwrite=metadata["overwrite"])
         except WriteRejected as e:
             return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
 
@@ -357,7 +357,7 @@ def _commit(
             metadata["path"],
             staged_path,
             create_dirs=metadata["create_dirs"],
-            overwrite=placement,
+            overwrite=may_overwrite,
         )
         metadata["completed_at"] = int(time.time())
         metadata["size"] = size
@@ -372,7 +372,9 @@ def _commit(
             "sha256": sha256,
         }, warnings), 201 if is_new else 200
     except FileExistsError as e:
-        return {"error": str(e), "upload_id": upload_id, "path": metadata.get("path")}, 409
+        # With overwrite on, only a create-only placement after an approved create gets here.
+        error = raced_create(metadata["path"]) if metadata.get("overwrite") else str(e)
+        return {"error": error, "upload_id": upload_id, "path": metadata.get("path")}, 409
     except ValueError as e:
         return {"error": str(e), "upload_id": upload_id}, 400
     except Exception as e:  # noqa: BLE001
