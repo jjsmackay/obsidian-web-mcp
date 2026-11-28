@@ -34,6 +34,8 @@ them cheap.
 
 import logging
 
+from .vault import resolve_vault_path
+
 logger = logging.getLogger(__name__)
 
 # Registered at startup (before serving), consulted during request handling.
@@ -91,3 +93,12 @@ def run_write_guards(operation: str, path: str, content) -> None:
             # A crashing guard has not approved the write: refuse rather than fall through.
             logger.error("Write guard %s failed for %s %s: %s", getattr(guard, "__name__", guard), operation, path, e)
             raise WriteRejected({"reason": f"write guard failed: {type(e).__name__}"}) from e
+
+
+def guard_write(path: str, content) -> None:
+    """``run_write_guards`` for a write to ``path``, labelled ``created`` or ``updated`` by
+    whether the file exists now. With no guards registered it returns before touching disk.
+    """
+    if not _write_guards:
+        return
+    run_write_guards("updated" if resolve_vault_path(path).exists() else "created", path, content)

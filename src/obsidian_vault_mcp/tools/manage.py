@@ -6,7 +6,7 @@ from ..links import update_links_for_move
 from ..serialization import dumps
 from ..vault import check_move, list_directory, move_path, delete_path, read_file
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, run_write_guards
+from ..write_guards import WriteRejected, has_write_guards, run_write_guards
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ def vault_list(
 
 def _moved_content(source: str):
     """The text a move carries, for the write guards: a .md file's content, else None."""
-    if not source.endswith(".md"):
+    if not source.lower().endswith(".md"):
         return None
     try:
         content, _ = read_file(source)
@@ -70,8 +70,9 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
                 "dry_run": True,
                 "links": update_links_for_move(source, destination, dry_run=True),
             })
-        check_move(source, destination, create_dirs)  # validate before any guard sees the path
-        run_write_guards("moved", destination, _moved_content(source))
+        if has_write_guards():
+            check_move(source, destination, create_dirs)  # validate before any guard sees the path
+            run_write_guards("moved", destination, _moved_content(source))
         moved = move_path(source, destination, create_dirs=create_dirs)
         if moved:
             fire_write("moved", [source, destination])

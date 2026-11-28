@@ -15,7 +15,7 @@ from ..models import normalize_edit_aliases
 from ..serialization import dumps
 from ..vault import resolve_vault_path, read_file, write_bytes_atomic, write_file_atomic
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, run_write_guards
+from ..write_guards import WriteRejected, guard_write, run_write_guards
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ def vault_write(
                     "created": False,
                 })
 
-        run_write_guards("updated" if resolve_vault_path(path).exists() else "created", path, content)
+        guard_write(path, content)
         try:
             is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=overwrite)
         except FileExistsError:
@@ -169,7 +169,7 @@ def vault_write_binary(
                 "media_type": media_type,
             })
 
-        run_write_guards("updated" if resolved.exists() else "created", path, decoded)
+        guard_write(path, decoded)
         is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=overwrite)
 
         fire_write("created" if is_new else "updated", [path])

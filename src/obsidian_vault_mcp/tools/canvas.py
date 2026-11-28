@@ -13,7 +13,7 @@ import string
 
 from ..serialization import dumps
 from ..vault import read_file, resolve_vault_path, write_file_atomic
-from ..write_guards import WriteRejected, run_write_guards
+from ..write_guards import WriteRejected, guard_write, run_write_guards
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +104,7 @@ def vault_canvas_add_node(path: str, node: dict) -> str:
 
         canvas["nodes"].append(node)
         body = _canvas_body(canvas)
-        run_write_guards("updated" if resolve_vault_path(path).exists() else "created", path, body)
+        guard_write(path, body)
         is_new, size = write_file_atomic(path, body, create_dirs=True)
         return dumps({
             "path": path,
