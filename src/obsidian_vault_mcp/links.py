@@ -397,7 +397,7 @@ def update_links_for_move(source: str, destination: str, *, dry_run: bool = Fals
                 summary["diffs"][new_rel] = _unified_diff(new_rel, content, new_content)
             else:
                 try:
-                    warnings = guard_write(rel, new_content, operation="updated")
+                    warnings = guard_write(rel, new_content, operation="updated").warnings
                     write_file_atomic(rel, new_content, create_dirs=False)
                     if warnings:
                         summary.setdefault("warnings", {})[new_rel] = warnings

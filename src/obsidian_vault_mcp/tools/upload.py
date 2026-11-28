@@ -349,7 +349,7 @@ def _commit(
         # Guards get the staged file's Path, not its bytes: an upload can run to
         # VAULT_UPLOAD_MAX_BYTES and this path exists to avoid holding it in memory.
         try:
-            warnings = guard_write(metadata["path"], staged_path)
+            warnings, placement = guard_write(metadata["path"], staged_path, overwrite=metadata["overwrite"])
         except WriteRejected as e:
             return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
 
@@ -357,7 +357,7 @@ def _commit(
             metadata["path"],
             staged_path,
             create_dirs=metadata["create_dirs"],
-            overwrite=metadata["overwrite"],
+            overwrite=placement,
         )
         metadata["completed_at"] = int(time.time())
         metadata["size"] = size

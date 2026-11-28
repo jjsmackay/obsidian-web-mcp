@@ -505,3 +505,50 @@ def test_every_function_that_writes_the_vault_consults_the_guards():
             if called & primitives and "guard_write" not in called:
                 unguarded.append(f"{file.relative_to(root)}:{fn.name}")
     assert unguarded == []
+
+
+
+# --- adversarial regressions ---
+
+def _create_behind_the_guards_back(vault_dir):
+    """A guard that, while approving a create, lets another writer create the file first."""
+    def guard(intent):
+        if intent.operation == "created":
+            (vault_dir / intent.path).write_text("other writer\n")
+
+    write_guards._write_guards.clear()
+    write_guards.register_write_guard(guard)
+
+
+def test_a_create_raced_by_another_writer_is_not_overwritten(vault_dir):
+    _create_behind_the_guards_back(vault_dir)
+    try:
+        resp = json.loads(vault_write("raced.md", "mine"))
+        appended = json.loads(vault_append("raced2.md", "mine"))
+        node = json.loads(vault_canvas_add_node("raced.canvas", {"type": "text", "text": "t", "x": 0, "y": 0, "width": 1, "height": 1}))
+    finally:
+        write_guards._write_guards.clear()
+    assert "retry" in resp["error"]
+    assert (vault_dir / "raced.md").read_text() == "other writer\n"
+    assert "error" in appended and (vault_dir / "raced2.md").read_text() == "other writer\n"
+    assert "error" in node and (vault_dir / "raced.canvas").read_text() == "other writer\n"
+
+
+def test_renaming_to_md_shows_the_guard_the_content(vault_dir, seen):
+    (vault_dir / "notes.txt").write_text("plain text\n")
+    vault_move("notes.txt", "notes.md")
+    assert seen == [("moved", "notes.md", "plain text\n")]
+
+
+def test_unserialisable_rejection_still_returns_a_clean_refusal(vault_dir):
+    write_guards._write_guards.clear()
+
+    def guard(intent):
+        raise WriteRejected({"errors": {"E1"}})
+
+    write_guards.register_write_guard(guard)
+    try:
+        batch = json.loads(vault_batch_frontmatter_update([{"path": "test-note.md", "fields": {"a": 1}}]))
+    finally:
+        write_guards._write_guards.clear()
+    assert batch["results"][0]["rejected"] is True

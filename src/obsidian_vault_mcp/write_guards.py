@@ -8,8 +8,13 @@ with zero guards the tools do no extra work and the stock server's behaviour is 
 
 A guard receives one frozen ``WriteIntent`` and answers in one of three ways::
 
+    def overlaps(path, root="Templates"):
+        # Whole components, either way round: a directory move or delete names only the
+        # directory, and a move's source matters as much as its destination.
+        return path is not None and (path == root or path.startswith(root + "/") or root.startswith(path + "/"))
+
     def guard(intent):
-        if intent.path == "Templates" or intent.path.startswith("Templates/"):
+        if overlaps(intent.path) or overlaps(intent.source):
             raise WriteRejected("Templates/ is read-only")    # refuse
         if isinstance(intent.content, str) and "status:" not in intent.content:
             return ["status missing"]                          # approve, with warnings
@@ -25,9 +30,11 @@ a coroutine function is refused at registration. See the README for the response
 import inspect
 import logging
 from dataclasses import dataclass
+from typing import NamedTuple
 from pathlib import Path
 
 from . import config
+from .serialization import dumps
 from .vault import resolve_vault_path
 
 logger = logging.getLogger(__name__)
@@ -48,6 +55,9 @@ class WriteIntent:
                vault), so a large upload is not loaded into memory; ``None`` for a delete
                and any other move.
     source:    for "moved", the canonical source path; otherwise ``None``.
+
+    Canonical means symlinks resolved, nothing more: on a case-insensitive filesystem
+    compare casefolded, or ``templates/x.md`` and ``Templates/x.md`` are the same file.
 
     A directory move or delete names the directory alone, not the files under it, so a
     path rule must treat ``path`` and ``source`` as possible ancestors of what it protects.
@@ -72,6 +82,12 @@ class WriteRejected(Exception):
             payload = {}
         elif not isinstance(payload, dict):
             payload = {"reason": str(payload)}
+        try:
+            dumps(payload)
+        except (TypeError, ValueError):
+            # The payload lands in a JSON response; one that can't be serialised would turn
+            # a clean refusal into a crash, possibly after part of the operation landed.
+            payload = {"reason": str(payload.get("reason") or "write rejected by guard")}
         self.payload = payload
         self.warnings = list(warnings or [])
         super().__init__(payload.get("reason") or "write rejected by guard")
@@ -79,6 +95,7 @@ class WriteRejected(Exception):
     def response(self, path: str) -> dict:
         """The error response a tool returns for this rejection; core keys win over the payload."""
         result = {**self.payload, "error": str(self), "path": path, "rejected": True}
+        result.pop("warnings", None)  # core owns the key: always list[str], present only when non-empty
         return with_warnings(result, self.warnings)
 
 
@@ -138,6 +155,13 @@ def _canonical(resolved: Path) -> str:
     return resolved.relative_to(config.VAULT_PATH.resolve()).as_posix()
 
 
+class Approval(NamedTuple):
+    """What the guards allowed: their warnings, and how the write may place the file."""
+
+    warnings: list[str]
+    overwrite: bool
+
+
 def guard_write(
     path: str,
     content=None,
@@ -145,25 +169,30 @@ def guard_write(
     operation: str | None = None,
     source: str | None = None,
     overwrite: bool = True,
-) -> list[str]:
-    """Consult the guards for a write to ``path`` and return their warnings.
+) -> Approval:
+    """Consult the guards for a write to ``path``.
 
     Paths are made canonical first. ``operation`` defaults to ``updated`` or ``created`` by
     whether the file exists now. A write the tool will refuse anyway is not put to the
     guards: a create-only write (``overwrite=False``) over an existing file, or a delete of
     a missing one. With no guards registered it returns before touching disk.
+
+    The caller places the file with the returned ``overwrite``. Guards approved a "created"
+    write, so it must not replace a file another writer put there in the meantime; it is
+    placed create-only, and that writer's file makes it fail rather than be overwritten.
     """
     if not _write_guards:
-        return []
+        return Approval([], overwrite)
     resolved = resolve_vault_path(path)
     if operation is None or operation == "deleted" or not overwrite:
         exists = resolved.exists()
         if (exists and not overwrite) or (operation == "deleted" and not exists):
-            return []
+            return Approval([], overwrite)
         if operation is None:
             operation = "updated" if exists else "created"
     canonical_source = _canonical(resolve_vault_path(source)) if source is not None else None
-    return run_write_guards(WriteIntent(operation, _canonical(resolved), content, canonical_source))
+    warnings = run_write_guards(WriteIntent(operation, _canonical(resolved), content, canonical_source))
+    return Approval(warnings, overwrite and operation != "created")
 
 
 def with_warnings(result: dict, warnings: list) -> dict:

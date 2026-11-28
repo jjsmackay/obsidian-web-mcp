@@ -70,12 +70,16 @@ def vault_write(
                     "created": False,
                 })
 
-        warnings = guard_write(path, content, overwrite=overwrite)
+        warnings, placement = guard_write(path, content, overwrite=overwrite)
         try:
-            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=overwrite)
+            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=placement)
         except FileExistsError:
             return dumps({
-                "error": f"File already exists: {path}. Set overwrite=true to replace it.",
+                "error": (
+                    f"File already exists: {path}. Set overwrite=true to replace it."
+                    if not overwrite
+                    else f"{path} was created by another write while this one was checked; retry it."
+                ),
                 "path": path,
                 "created": False,
             })
@@ -169,8 +173,8 @@ def vault_write_binary(
                 "media_type": media_type,
             })
 
-        warnings = guard_write(path, decoded)
-        is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=overwrite)
+        warnings, placement = guard_write(path, decoded, overwrite=overwrite)
+        is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=placement)
 
         fire_write("created" if is_new else "updated", [path])
         return dumps(with_warnings({"path": path, "created": is_new, "size": size, "media_type": media_type}, warnings))
@@ -447,7 +451,7 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
         changed = content != original_content
         warnings = []
         if changed:
-            warnings = guard_write(path, content, operation="updated")
+            warnings = guard_write(path, content, operation="updated").warnings
             write_file_atomic(path, content, create_dirs=False)
             fire_write("updated", [path])
 
@@ -528,8 +532,8 @@ def vault_append(
         warnings = []
         if changed:
             operation = "created" if created else "updated"
-            warnings = guard_write(path, new_content, operation=operation)
-            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs)
+            warnings, placement = guard_write(path, new_content, operation=operation)
+            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs, overwrite=placement)
             fire_write(operation, [path])
         else:
             size = len(existing_content.encode("utf-8"))
@@ -586,7 +590,7 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
                 post.metadata[key] = value
 
             new_content = frontmatter.dumps(post)
-            warnings = guard_write(file_path, new_content, operation="updated")
+            warnings = guard_write(file_path, new_content, operation="updated").warnings
             write_file_atomic(file_path, new_content, create_dirs=False)
 
             results.append(with_warnings({"path": file_path, "updated": True}, warnings))

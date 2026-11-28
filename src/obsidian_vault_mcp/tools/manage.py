@@ -37,14 +37,17 @@ def vault_list(
         return dumps({"error": str(e)})
 
 
-def _moved_content(source: str):
-    """The text a move carries, for the write guards: a .md file's content, else None."""
-    if not source.lower().endswith(".md"):
+def _moved_content(source: str, destination: str):
+    """The text a move carries, for the write guards, when either end is a .md file; else None.
+
+    Judged by both ends: renaming notes.txt to notes.md lands a note as surely as a write does.
+    """
+    if not (source.lower().endswith(".md") or destination.lower().endswith(".md")):
         return None
     try:
         content, _ = read_file(source)
         return content
-    except (FileNotFoundError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
 
 
@@ -73,7 +76,7 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
         warnings = []
         if has_write_guards():  # skips the extra validation and the source read when unguarded
             check_move(source, destination, create_dirs)  # validate before any guard sees the path
-            warnings = guard_write(destination, _moved_content(source), operation="moved", source=source)
+            warnings = guard_write(destination, _moved_content(source, destination), operation="moved", source=source).warnings
         moved = move_path(source, destination, create_dirs=create_dirs)
         if moved:
             fire_write("moved", [source, destination])
@@ -103,7 +106,7 @@ def vault_delete(path: str, confirm: bool = False) -> str:
         })
 
     try:
-        warnings = guard_write(path, operation="deleted")
+        warnings = guard_write(path, operation="deleted").warnings
         deleted = delete_path(path)
         if deleted:
             fire_write("deleted", [path])
