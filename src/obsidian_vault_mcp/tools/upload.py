@@ -33,7 +33,7 @@ from ..audit import build_audit_record, should_audit_operation, snapshot_path, w
 from ..serialization import dumps
 from ..vault import write_file_from_path_atomic
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, _collect_warnings, _raced_create, _with_warnings
+from ..write_guards import WriteRejected, _collect_warnings, _with_warnings
 from .write import _validate_binary_target
 
 logger = logging.getLogger(__name__)
@@ -371,9 +371,7 @@ def _commit(
             "sha256": sha256,
         }, warnings), 201 if is_new else 200
     except FileExistsError as e:
-        # With overwrite on, only a create-only placement after an approved create gets here.
-        error = _raced_create(metadata["path"]) if metadata.get("overwrite") else str(e)
-        return {"error": error, "upload_id": upload_id, "path": metadata.get("path")}, 409
+        return {"error": str(e), "upload_id": upload_id, "path": metadata.get("path")}, 409
     except ValueError as e:
         return {"error": str(e), "upload_id": upload_id}, 400
     except Exception as e:  # noqa: BLE001

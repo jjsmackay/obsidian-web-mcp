@@ -22,10 +22,8 @@ import json
 import os
 import shutil
 from pathlib import Path
-from urllib.parse import urlparse
 
 import pytest
-from starlette.testclient import TestClient
 
 from obsidian_vault_mcp import config, content_extractors, server, write_events, write_guards
 from obsidian_vault_mcp.frontmatter_index import FrontmatterIndex, parse_frontmatter
@@ -37,6 +35,9 @@ from obsidian_vault_mcp.vault import (
     write_file_from_path_atomic,
 )
 from obsidian_vault_mcp.write_guards import WriteIntent, WriteRejected, register_write_guard
+
+from .test_content_extractors import call_tool
+from .test_signed_upload import client, local_path, request_url
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
 PDF = b"%PDF-1.4\n\xff\xfe\x00\x01 scanned page bytes\n%%EOF\n"
@@ -61,21 +62,10 @@ def upload_env(vault_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "VAULT_AUDIT_LOG_PATH", str(tmp_path / "audit" / "audit.jsonl"))
 
 
-def call_tool(name: str, arguments: dict) -> dict:
-    """Through the FastMCP registration, input models and audit wrapper, as a client does."""
-    result = asyncio.run(server.mcp.call_tool(name, arguments))
-    if isinstance(result, tuple):
-        result = result[0]
-    return json.loads("".join(getattr(block, "text", "") for block in result))
-
-
-def upload(path: str, body: bytes = PNG, **grant) -> tuple[int, dict]:
+def upload(path: str, body: bytes = PNG) -> tuple[int, dict]:
     """Request a signed upload URL through the tool and POST to it through build_app."""
-    grant = call_tool("vault_request_upload_url", {"path": path, "media_type": "image/png", "max_size_bytes": len(body), **grant})
-    assert "error" not in grant, grant
-    parsed = urlparse(grant["upload_url"])
-    client = TestClient(server.build_app(), raise_server_exceptions=False)
-    response = client.post(f"{parsed.path}?{parsed.query}", content=body, headers={"Content-Type": "image/png"})
+    grant = request_url(path=path, max_size_bytes=len(body))
+    response = client().post(local_path(grant["upload_url"]), content=body, headers={"Content-Type": "image/png"})
     return response.status_code, response.json()
 
 
@@ -394,7 +384,7 @@ def test_preapproval_cannot_leak_past_the_move_that_made_it(vault_dir):
     consulted = []
     register_write_guard(lambda i: consulted.append(i.path))
     intent = WriteIntent("updated", "test-note.md", "x")
-    with write_guards._preapproved({intent}):
+    with write_guards._preapproved({intent: []}):
         write_file_atomic("test-note.md", "x")
     write_file_atomic("test-note.md", "x")
     assert consulted == ["test-note.md"]

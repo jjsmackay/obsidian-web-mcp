@@ -183,7 +183,7 @@ def seen(vault_dir):
 
 def test_guard_write_with_no_guards_touches_nothing(vault_dir):
     # A path that would fail validation proves no resolution happens with zero guards.
-    assert write_guards._guard_write(".hidden/x.md", "text") == ([], True)
+    assert write_guards._guard_write(".hidden/x.md", "text") is True
 
 
 def test_guard_write_infers_created_and_updated(vault_dir, seen):
@@ -206,8 +206,8 @@ def test_guard_write_canonicalises_paths(vault_dir, seen):
 
 
 def test_guard_write_skips_writes_the_tool_will_refuse(vault_dir, seen):
-    assert write_guards._guard_write("test-note.md", "x", overwrite=False) == ([], False)
-    assert write_guards._guard_write("missing.md", operation="deleted").warnings == []
+    assert write_guards._guard_write("test-note.md", "x", overwrite=False) is False
+    assert write_guards._guard_write("missing.md", operation="deleted") is True
     assert seen == []
 
 
@@ -219,9 +219,9 @@ def test_guard_write_still_validates_the_path(vault_dir, seen):
 
 def test_an_approved_create_is_placed_create_only(vault_dir, seen):
     """So a file another writer puts there after the guard ran is never overwritten as a 'create'."""
-    assert write_guards._guard_write("new.md", "a").overwrite is False
-    assert write_guards._guard_write("test-note.md", "b").overwrite is True
-    assert write_guards._guard_write("new.md", "a", overwrite=False).overwrite is False
+    assert write_guards._guard_write("new.md", "a") is False
+    assert write_guards._guard_write("test-note.md", "b") is True
+    assert write_guards._guard_write("new.md", "a", overwrite=False) is False
 
 
 def test_unserialisable_payload_keys_are_dropped_alone(caplog):

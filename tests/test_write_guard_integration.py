@@ -35,6 +35,16 @@ PNG_1X1 = base64.b64encode(
 ).decode()
 
 
+@pytest.fixture(autouse=True)
+def clean_registries():
+    """No guard or listener outlives its test, whatever the test does."""
+    write_guards._write_guards.clear()
+    write_events._write_listeners.clear()
+    yield
+    write_guards._write_guards.clear()
+    write_events._write_listeners.clear()
+
+
 @pytest.fixture
 def seen():
     """Record every (operation, path, content) a guard is consulted with; isolate the registry."""
@@ -582,11 +592,11 @@ def test_every_vault_write_primitive_consults_the_guards():
             for n in ast.walk(fn) if isinstance(n, ast.Call)
         }
 
-    primitives = {"write_file_atomic", "write_bytes_atomic", "write_file_from_path_atomic", "move_path", "delete_path"}
-    assert {name for name in primitives if "_guard_write" not in calls(functions[name])} == set()
-    # The unguarded placement is reached only through a guarded primitive.
-    placers = {name for name, fn in functions.items() if "_place_atomic" in calls(fn)}
-    assert placers <= primitives
+    writers = {"write_file_atomic", "write_bytes_atomic", "write_file_from_path_atomic"}
+    # Writes place through _place_atomic, which consults the guards; moves and deletes do it themselves.
+    assert {name for name in writers if "_place_atomic" not in calls(functions[name])} == set()
+    assert {name for name in ("_place_atomic", "move_path", "delete_path") if "_guard_write" not in calls(functions[name])} == set()
+    assert {name for name, fn in functions.items() if "_place_atomic" in calls(fn)} <= writers
     # And nothing outside vault.py places a file in the vault by hand.
     import obsidian_vault_mcp
     from pathlib import Path as _Path

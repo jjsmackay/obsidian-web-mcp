@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import config
 from .content_extractors import apply_content_extractors
-from .write_guards import _guard_write
+from .write_guards import CreateRaced, _guard_write, _has_write_guards
 
 
 def _publish_mode(target: Path, tmp_fd: int) -> None:
@@ -181,8 +181,7 @@ def write_file_atomic(
         raise ValueError(
             f"Content size {len(encoded)} bytes exceeds limit of {config.MAX_CONTENT_SIZE} bytes"
         )
-    overwrite = _guard_write(relative_path, content, overwrite=overwrite).overwrite
-    is_new = _place_atomic(relative_path, lambda f: f.write(encoded), create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, lambda f: f.write(encoded), create_dirs, overwrite, content)
     return is_new, len(encoded)
 
 
@@ -203,8 +202,7 @@ def write_bytes_atomic(
         raise ValueError(
             f"Content size {len(content)} bytes exceeds limit of {config.MAX_BINARY_SIZE} bytes"
         )
-    overwrite = _guard_write(relative_path, content, overwrite=overwrite).overwrite
-    is_new = _place_atomic(relative_path, lambda f: f.write(content), create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, lambda f: f.write(content), create_dirs, overwrite, content)
     return is_new, len(content)
 
 
@@ -220,13 +218,12 @@ def write_file_from_path_atomic(
     not its bytes.
     """
     size = source.stat().st_size
-    overwrite = _guard_write(relative_path, source, overwrite=overwrite).overwrite
 
     def fill(f):
         with open(source, "rb") as src:
             shutil.copyfileobj(src, f, 1024 * 1024)
 
-    is_new = _place_atomic(relative_path, fill, create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, fill, create_dirs, overwrite, source)
     return is_new, size
 
 
@@ -234,12 +231,16 @@ def write_file_from_path_atomic(
 _NO_HARDLINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS})
 
 
-def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) -> bool:
-    """Fill a temp file next to the target, then replace or no-clobber link it into place.
+def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool, content) -> bool:
+    """Consult the write guards, then fill a temp file next to the target and replace or
+    no-clobber link it into place.
 
-    Never call this directly: the public write functions consult the write guards first.
+    ``content`` is what the guards are shown (see ``write_guards.WriteIntent``). A create
+    they approved is placed create-only; losing that to another writer raises CreateRaced.
     """
     path = resolve_vault_path(relative_path)
+    requested_overwrite = overwrite
+    overwrite = _guard_write(relative_path, content, overwrite=overwrite)
     is_new = not path.exists()
 
     if create_dirs:
@@ -259,13 +260,15 @@ def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) 
                 try:
                     os.link(tmp_path, path)
                 except OSError as e:
-                    if isinstance(e, FileExistsError) or e.errno not in _NO_HARDLINKS:
+                    if e.errno not in _NO_HARDLINKS:
                         raise
                     # No hardlinks on this filesystem (SMB, exFAT, FUSE mounts): claim the
                     # name exclusively, then replace the empty placeholder with the content.
                     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
                     os.replace(tmp_path, path)
             except FileExistsError:
+                if requested_overwrite:
+                    raise CreateRaced(relative_path) from None
                 raise FileExistsError(f"File already exists: {relative_path}")
             finally:
                 try:
@@ -333,7 +336,8 @@ def move_path(
     already exists. Consults the write guards after validating the move.
     """
     src, dst = check_move(source, destination, create_dirs)
-    _guard_write(destination, moved_content(source, destination), operation="moved", source=source)
+    if _has_write_guards():  # spares the source read when nothing is guarding
+        _guard_write(destination, moved_content(source, destination), operation="moved", source=source)
 
     if create_dirs:
         dst.parent.mkdir(parents=True, exist_ok=True)

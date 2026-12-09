@@ -45,7 +45,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 
 from . import config
 from .serialization import dumps
@@ -107,9 +106,15 @@ def _serialisable(payload: dict) -> dict:
     return kept
 
 
-def _raced_create(path: str) -> str:
-    """The error for a create-only placement that lost to a concurrent writer."""
-    return f"{path} was created by another write while this one was checked; retry it."
+class CreateRaced(FileExistsError):
+    """A create the guards approved lost to another writer, so it was not placed.
+
+    Raised by the write layer, which alone knows it placed the file create-only because
+    the guards approved a "created". The message tells the caller to retry.
+    """
+
+    def __init__(self, path: str):
+        super().__init__(f"{path} was created by another write while this one was checked; retry it.")
 
 
 class WriteRejected(Exception):
@@ -195,8 +200,8 @@ def run_write_guards(intent: WriteIntent) -> list[str]:
 
 # Warnings from guarded writes made while a tool collects them (see _collect_warnings).
 _collected: ContextVar[list | None] = ContextVar("write_guard_warnings", default=None)
-# Intents the guards have already approved in this call (see _preapproved).
-_approved: ContextVar[set | None] = ContextVar("write_guard_approved", default=None)
+# Intents the guards have already approved in this call, with their warnings (see _preapproved).
+_approved: ContextVar[dict | None] = ContextVar("write_guard_approved", default=None)
 
 
 @contextmanager
@@ -214,15 +219,16 @@ def _collect_warnings():
 
 
 @contextmanager
-def _preapproved(intents):
+def _preapproved(approved: dict):
     """Skip the guards, once each, for writes the block makes exactly as already approved.
 
-    A move consults the guards for itself and every link rewrite before anything lands, so
-    a refused rewrite can refuse the whole move. The writes that follow match those
-    intents and are not put to the guards a second time. A write that no longer matches
-    (the file changed in between) is consulted afresh.
+    ``approved`` maps each approved intent to its warnings. A move consults the guards for
+    itself and every link rewrite before anything lands, so a refused rewrite can refuse
+    the whole move. The writes that follow match those intents and are not put to the
+    guards a second time; their stored warnings go to the collector as a fresh consult's
+    would. A write that no longer matches (the file changed in between) is consulted afresh.
     """
-    token = _approved.set(set(intents))
+    token = _approved.set(dict(approved))
     try:
         yield
     finally:
@@ -231,13 +237,6 @@ def _preapproved(intents):
 
 def _canonical(resolved: Path) -> str:
     return resolved.relative_to(config.VAULT_PATH.resolve()).as_posix()
-
-
-class _Approval(NamedTuple):
-    """What the guards allowed: their warnings, and how the write may place the file."""
-
-    warnings: list[str]
-    overwrite: bool
 
 
 def _intent(
@@ -274,31 +273,30 @@ def _guard_write(
     operation: str | None = None,
     source: str | None = None,
     overwrite: bool = True,
-) -> _Approval:
-    """Consult the guards for a write to ``path``; called by the write layer in ``vault``.
+) -> bool:
+    """Consult the guards for a write to ``path``; return how the file may be placed.
 
-    With no guards registered it returns before touching disk. Warnings also go to the
-    active collector, if any.
+    Called by the write layer in ``vault``. With no guards registered it returns before
+    touching disk. Warnings go to the active collector, if any.
 
-    The caller places the file with the returned ``overwrite``. Guards approved a "created"
-    write, so it must not replace a file another writer put there in the meantime; it is
-    placed create-only, and that writer's file makes it fail rather than be overwritten.
+    Returns the ``overwrite`` to place the file with. Guards approved a "created" write,
+    so it must not replace a file another writer put there in the meantime; it is placed
+    create-only, and that writer's file makes it fail rather than be overwritten.
     """
     if not _write_guards:
-        return _Approval([], overwrite)
+        return overwrite
     intent = _intent(path, content, operation=operation, source=source, overwrite=overwrite)
     if intent is None:
-        return _Approval([], overwrite)
+        return overwrite
     approved = _approved.get()
     if approved is not None and intent in approved:
-        approved.discard(intent)
-        warnings = []
+        warnings = approved.pop(intent)
     else:
         warnings = run_write_guards(intent)
-        sink = _collected.get()
-        if sink is not None:
-            sink.extend(warnings)
-    return _Approval(warnings, overwrite and intent.operation != "created")
+    sink = _collected.get()
+    if sink is not None:
+        sink.extend(warnings)
+    return overwrite and intent.operation != "created"
 
 
 def _with_warnings(result: dict, warnings: list) -> dict:
