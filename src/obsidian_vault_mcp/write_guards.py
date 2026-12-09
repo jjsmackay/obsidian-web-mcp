@@ -4,7 +4,13 @@ Lets an extension VETO a vault mutation before it touches disk -- a schema check
 protected-path rule, a secrets scan -- or approve it with warnings the agent sees in the
 tool's response. The write listener in ``write_events`` runs after the write lands and so
 can only react; this seam runs before and can refuse. Core stays a no-op callback list:
-with zero guards the tools do no extra work and the stock server's behaviour is unchanged.
+with zero guards no write does extra work and the stock server's behaviour is unchanged.
+
+Guards are consulted in the shared write layer (``vault.write_file_atomic``,
+``write_bytes_atomic``, ``write_file_from_path_atomic``, ``move_path``, ``delete_path``),
+not in the tools, so every write through those functions is guarded: the MCP tools, a
+signed-upload commit, a move's link rewrites, and an extension or timer that writes
+through them.
 
 A guard receives one frozen ``WriteIntent`` and answers in one of three ways::
 
@@ -24,18 +30,25 @@ A guard receives one frozen ``WriteIntent`` and answers in one of three ways::
 
 It is a veto, never a transform: core writes the content it computed itself. Unlike a
 listener, a guard FAILS CLOSED: any other exception or return value refuses the write, and
-a coroutine function is refused at registration. See the README for the response shapes.
+a coroutine function is refused at registration.
+
+A guard is a policy check that runs in trusted, in-process code; it is not a security
+boundary. It shares the server's process and permissions, and anything that can register
+a guard can already write the vault directly. It must be free of side effects, since a
+guard can be consulted for a write that then does not happen (a dry run, a move refused
+over another file's rewrite), and it must not log note content.
 """
 
 import inspect
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from . import config
 from .serialization import dumps
-from .vault import resolve_vault_path
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +66,16 @@ class WriteIntent:
     content:   the full resulting text, or bytes for a binary write; the source text for a
                moved ``.md``; a signed upload's staged file as a ``Path`` (outside the
                vault), so a large upload is not loaded into memory; ``None`` for a delete
-               and any other move.
+               and any other move. Never text a content extractor produced for a binary.
     source:    for "moved", the canonical source path; otherwise ``None``.
+
+    When a guard runs, nothing has changed on disk: the file at ``path`` still holds its
+    old content for an "updated", and is absent for a "created". A guard that compares
+    before and after (refusing a write that makes a note worse, say) reads the old state
+    from ``path``. For "moved", the file is still at ``source``. One exception: a move
+    consults the guards for each link rewrite before the move lands, and a rewrite of a
+    file that moves with it names the path it will have afterwards, so its current text is
+    at the matching path under ``source``.
 
     Canonical means symlinks resolved, nothing more: on a case-insensitive filesystem
     compare casefolded, or ``templates/x.md`` and ``Templates/x.md`` are the same file.
@@ -73,7 +94,7 @@ def _serialisable(payload: dict) -> dict:
     """The payload minus any key whose value can't go in a JSON response.
 
     An unserialisable value would turn a clean refusal into a crash, possibly after part of
-    the operation (a move, a batch) had landed.
+    the operation (a batch) had landed.
     """
     kept = {}
     for key, value in payload.items():
@@ -134,6 +155,8 @@ def _has_write_guards() -> bool:
 
 
 def _refuse(guard, intent: WriteIntent, reason: str, warnings: list) -> WriteRejected:
+    # The path and the failure's type only: never the content, nor the exception's message,
+    # which may quote it.
     logger.error(
         "Write guard %s refused %s %s: %s", getattr(guard, "__name__", guard), intent.operation, intent.path, reason
     )
@@ -144,9 +167,9 @@ def run_write_guards(intent: WriteIntent) -> list[str]:
     """Consult every guard in registration order and return their warnings.
 
     Raises ``WriteRejected`` on the first refusal, carrying the warnings gathered so far.
-    Public, like ``fire_write``, so an extension that writes on its own path can gate those
-    writes through the same guards. Pass canonical paths, and place an approved "created"
-    write create-only, as core does.
+    Core calls this from the shared write layer, so a write through ``vault`` is already
+    guarded. Call it yourself only for a write that bypasses that layer, passing a
+    canonical path, and place an approved "created" write create-only, as core does.
     """
     warnings: list[str] = []
     for guard in _write_guards:
@@ -168,6 +191,44 @@ def run_write_guards(intent: WriteIntent) -> list[str]:
     return warnings
 
 
+# --- core plumbing: how the write layer consults the guards ---
+
+# Warnings from guarded writes made while a tool collects them (see _collect_warnings).
+_collected: ContextVar[list | None] = ContextVar("write_guard_warnings", default=None)
+# Intents the guards have already approved in this call (see _preapproved).
+_approved: ContextVar[set | None] = ContextVar("write_guard_approved", default=None)
+
+
+@contextmanager
+def _collect_warnings():
+    """Gather the warnings of every guarded write made inside the block, for the tool's response.
+
+    The write layer has no response to put them in, so it hands them up through this. A
+    write made with no collector active (an extension's own write) drops its warnings.
+    """
+    token = _collected.set([])
+    try:
+        yield _collected.get()
+    finally:
+        _collected.reset(token)
+
+
+@contextmanager
+def _preapproved(intents):
+    """Skip the guards, once each, for writes the block makes exactly as already approved.
+
+    A move consults the guards for itself and every link rewrite before anything lands, so
+    a refused rewrite can refuse the whole move. The writes that follow match those
+    intents and are not put to the guards a second time. A write that no longer matches
+    (the file changed in between) is consulted afresh.
+    """
+    token = _approved.set(set(intents))
+    try:
+        yield
+    finally:
+        _approved.reset(token)
+
+
 def _canonical(resolved: Path) -> str:
     return resolved.relative_to(config.VAULT_PATH.resolve()).as_posix()
 
@@ -179,6 +240,33 @@ class _Approval(NamedTuple):
     overwrite: bool
 
 
+def _intent(
+    path: str,
+    content=None,
+    *,
+    operation: str | None = None,
+    source: str | None = None,
+    overwrite: bool = True,
+) -> WriteIntent | None:
+    """The intent for a write to ``path``, or None when the write will be refused anyway.
+
+    Paths are made canonical. ``operation`` defaults to ``updated`` or ``created`` by
+    whether the file exists now. Not put to the guards: a create-only write
+    (``overwrite=False``) over an existing file, or a delete of a missing one.
+    """
+    from .vault import resolve_vault_path  # vault imports this module
+
+    resolved = resolve_vault_path(path)
+    if operation is None or operation == "deleted" or not overwrite:
+        exists = resolved.exists()
+        if (exists and not overwrite) or (operation == "deleted" and not exists):
+            return None
+        if operation is None:
+            operation = "updated" if exists else "created"
+    canonical_source = _canonical(resolve_vault_path(source)) if source is not None else None
+    return WriteIntent(operation, _canonical(resolved), content, canonical_source)
+
+
 def _guard_write(
     path: str,
     content=None,
@@ -187,12 +275,10 @@ def _guard_write(
     source: str | None = None,
     overwrite: bool = True,
 ) -> _Approval:
-    """Consult the guards for a write to ``path``.
+    """Consult the guards for a write to ``path``; called by the write layer in ``vault``.
 
-    Paths are made canonical first. ``operation`` defaults to ``updated`` or ``created`` by
-    whether the file exists now. A write the tool will refuse anyway is not put to the
-    guards: a create-only write (``overwrite=False``) over an existing file, or a delete of
-    a missing one. With no guards registered it returns before touching disk.
+    With no guards registered it returns before touching disk. Warnings also go to the
+    active collector, if any.
 
     The caller places the file with the returned ``overwrite``. Guards approved a "created"
     write, so it must not replace a file another writer put there in the meantime; it is
@@ -200,16 +286,19 @@ def _guard_write(
     """
     if not _write_guards:
         return _Approval([], overwrite)
-    resolved = resolve_vault_path(path)
-    if operation is None or operation == "deleted" or not overwrite:
-        exists = resolved.exists()
-        if (exists and not overwrite) or (operation == "deleted" and not exists):
-            return _Approval([], overwrite)
-        if operation is None:
-            operation = "updated" if exists else "created"
-    canonical_source = _canonical(resolve_vault_path(source)) if source is not None else None
-    warnings = run_write_guards(WriteIntent(operation, _canonical(resolved), content, canonical_source))
-    return _Approval(warnings, overwrite and operation != "created")
+    intent = _intent(path, content, operation=operation, source=source, overwrite=overwrite)
+    if intent is None:
+        return _Approval([], overwrite)
+    approved = _approved.get()
+    if approved is not None and intent in approved:
+        approved.discard(intent)
+        warnings = []
+    else:
+        warnings = run_write_guards(intent)
+        sink = _collected.get()
+        if sink is not None:
+            sink.extend(warnings)
+    return _Approval(warnings, overwrite and intent.operation != "created")
 
 
 def _with_warnings(result: dict, warnings: list) -> dict:

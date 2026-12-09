@@ -4,9 +4,17 @@ import logging
 
 from ..links import update_links_for_move
 from ..serialization import dumps
-from ..vault import check_move, list_directory, move_path, delete_path, read_file
+from ..vault import check_move, delete_path, list_directory, move_path, moved_content
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, _guard_write, _has_write_guards, _with_warnings
+from ..write_guards import (
+    WriteRejected,
+    _collect_warnings,
+    _has_write_guards,
+    _intent,
+    _preapproved,
+    _with_warnings,
+    run_write_guards,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,18 +45,42 @@ def vault_list(
         return dumps({"error": str(e)})
 
 
-def _moved_content(source: str, destination: str):
-    """The text a move carries, for the write guards, when either end is a .md file; else None.
+def _consult_move(source: str, destination: str, rewrites: dict) -> tuple[list, dict, set]:
+    """Put a move, and every link rewrite it will make, to the write guards before it lands.
 
-    Judged by both ends: renaming notes.txt to notes.md lands a note as surely as a write does.
+    ``rewrites`` maps each file a rewrite will change, by its post-move path, to its new
+    text (from a dry run of update_links_for_move). A refused rewrite refuses the whole
+    move: half a rename, with links left pointing at the old path, is worse than none.
+
+    Returns the move's warnings, the rewrites' warnings by file, and the approved intents,
+    which the writes that follow skip the guards for. Raises WriteRejected for the move
+    itself, or _RewritesRefused carrying each refused rewrite.
     """
-    if not (source.lower().endswith(".md") or destination.lower().endswith(".md")):
-        return None
-    try:
-        content, _ = read_file(source)
-        return content
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
+    move = _intent(destination, moved_content(source, destination), operation="moved", source=source)
+    warnings = run_write_guards(move)
+    link_warnings, refused, approved = {}, [], {move}
+    for rel, text in rewrites.items():
+        intent = _intent(rel, text, operation="updated")
+        try:
+            file_warnings = run_write_guards(intent)
+        except WriteRejected as e:
+            refused.append(e.response(rel))
+            continue
+        approved.add(intent)
+        if file_warnings:
+            link_warnings[rel] = file_warnings
+    if refused:
+        raise _RewritesRefused(refused, warnings)
+    return warnings, link_warnings, approved
+
+
+class _RewritesRefused(Exception):
+    """A guard refused one or more of a move's link rewrites, so the move is refused."""
+
+    def __init__(self, refused: list, warnings: list):
+        super().__init__(f"{len(refused)} link rewrite(s) refused by a write guard")
+        self.refused = refused
+        self.warnings = warnings
 
 
 def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run: bool = False) -> str:
@@ -59,42 +91,73 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
     after. The rewrite runs after the move and never undoes it, so if it fails
     the summary says so and the move still stands.
 
+    With write guards registered, the move and every rewrite it needs are put to the
+    guards first; a refusal of either refuses the move, and nothing is written.
+
     dry_run moves nothing and writes nothing. It checks the move would be allowed
-    and returns the same links summary plus a diff for each file, so the caller
-    sees how many notes a move would edit before making it.
+    (write guards included) and returns the same links summary plus a diff for each
+    file, so the caller sees how many notes a move would edit before making it.
     """
     try:
+        guarded = _has_write_guards()
+        warnings, link_warnings, approved = [], {}, set()
+        if dry_run or guarded:
+            check_move(source, destination, create_dirs)  # validate before any guard sees the path
+            rewrites = {} if guarded else None
+            preview = update_links_for_move(source, destination, dry_run=True, contents=rewrites)
+            if guarded:
+                warnings, link_warnings, approved = _consult_move(source, destination, rewrites)
         if dry_run:
-            check_move(source, destination, create_dirs)
-            return dumps({
+            if link_warnings:
+                preview["warnings"] = link_warnings
+            return dumps(_with_warnings({
                 "source": source,
                 "destination": destination,
                 "moved": False,
                 "dry_run": True,
-                "links": update_links_for_move(source, destination, dry_run=True),
-            })
-        warnings = []
-        if _has_write_guards():  # skips the extra validation and the source read when unguarded
-            check_move(source, destination, create_dirs)  # validate before any guard sees the path
-            warnings = _guard_write(destination, _moved_content(source, destination), operation="moved", source=source).warnings
-        moved = move_path(source, destination, create_dirs=create_dirs)
-        if moved:
-            fire_write("moved", [source, destination])
-        result = _with_warnings({"source": source, "destination": destination, "moved": moved}, warnings)
+                "links": preview,
+            }, warnings))
 
-        if moved:
-            summary = update_links_for_move(source, destination)
-            result["links"] = summary
-            if summary["files_updated"]:
-                fire_write("updated", summary["files"])
+        with _preapproved(approved):
+            moved = move_path(source, destination, create_dirs=create_dirs)
+            if moved:
+                fire_write("moved", [source, destination])
+            result = _with_warnings({"source": source, "destination": destination, "moved": moved}, warnings)
+
+            if moved:
+                summary = update_links_for_move(source, destination)
+                # Warnings from the up-front check, for the rewrites that landed as checked.
+                for rel in summary["files"]:
+                    if rel in link_warnings:
+                        summary.setdefault("warnings", {}).setdefault(rel, link_warnings[rel])
+                result["links"] = summary
+                if summary["files_updated"]:
+                    fire_write("updated", summary["files"])
         return dumps(result)
     except WriteRejected as e:
-        return dumps({**e.response(destination), "source": source, "destination": destination, "moved": False})
+        return dumps(_dry_run_flag({**e.response(destination), "source": source, "destination": destination, "moved": False}, dry_run))
+    except _RewritesRefused as e:
+        return dumps(_dry_run_flag(_with_warnings({
+            "error": f"{e}; nothing was moved",
+            "path": destination,
+            "rejected": True,
+            "source": source,
+            "destination": destination,
+            "moved": False,
+            "links": {"refused": e.refused},
+        }, e.warnings), dry_run))
     except ValueError as e:
         return dumps({"error": str(e), "source": source, "destination": destination})
     except Exception as e:
         logger.error(f"vault_move error: {e}")
         return dumps({"error": str(e), "source": source, "destination": destination})
+
+
+def _dry_run_flag(result: dict, dry_run: bool) -> dict:
+    """Mark a refusal returned by a dry run as one."""
+    if dry_run:
+        result["dry_run"] = True
+    return result
 
 
 def vault_delete(path: str, confirm: bool = False) -> str:
@@ -106,8 +169,8 @@ def vault_delete(path: str, confirm: bool = False) -> str:
         })
 
     try:
-        warnings = _guard_write(path, operation="deleted").warnings
-        deleted = delete_path(path)
+        with _collect_warnings() as warnings:
+            deleted = delete_path(path)
         if deleted:
             fire_write("deleted", [path])
         return dumps(_with_warnings({"path": path, "deleted": deleted}, warnings))

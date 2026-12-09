@@ -33,7 +33,7 @@ from ..audit import build_audit_record, should_audit_operation, snapshot_path, w
 from ..serialization import dumps
 from ..vault import write_file_from_path_atomic
 from ..write_events import fire_write
-from ..write_guards import WriteRejected, _guard_write, _raced_create, _with_warnings
+from ..write_guards import WriteRejected, _collect_warnings, _raced_create, _with_warnings
 from .write import _validate_binary_target
 
 logger = logging.getLogger(__name__)
@@ -349,16 +349,15 @@ def _commit(
         # Guards get the staged file's Path, not its bytes: an upload can run to
         # VAULT_UPLOAD_MAX_BYTES and this path exists to avoid holding it in memory.
         try:
-            warnings, may_overwrite = _guard_write(metadata["path"], staged_path, overwrite=metadata["overwrite"])
+            with _collect_warnings() as warnings:
+                is_new, size = write_file_from_path_atomic(
+                    metadata["path"],
+                    staged_path,
+                    create_dirs=metadata["create_dirs"],
+                    overwrite=metadata["overwrite"],
+                )
         except WriteRejected as e:
             return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
-
-        is_new, size = write_file_from_path_atomic(
-            metadata["path"],
-            staged_path,
-            create_dirs=metadata["create_dirs"],
-            overwrite=may_overwrite,
-        )
         metadata["completed_at"] = int(time.time())
         metadata["size"] = size
         metadata["sha256"] = sha256

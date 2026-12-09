@@ -6,8 +6,8 @@ returns the tool's error shape with the guard's payload merged in and leaves the
 untouched; a refused write fires no write event; a batch reports the refusal per file
 and still writes the others; a move passes the destination path and the source text;
 an approval's warnings reach the response, and only when there are any; core writes the
-content it computed, never anything a guard did to the intent;
-vault_edit does not consult guards on a dry run or a no-change edit; with no guards
+content it computed, never anything a guard did to the intent; dry runs consult the guards
+and write nothing; vault_edit does not consult guards on a no-change edit; with no guards
 registered every tool behaves exactly as before.
 """
 
@@ -89,10 +89,26 @@ def test_vault_edit_passes_resulting_content(vault_dir, seen):
     assert "edited note" in content and "test note" not in content
 
 
-def test_vault_edit_dry_run_and_no_change_do_not_consult_guards(vault_dir, seen):
-    vault_edit("test-note.md", [{"old_text": "test note", "new_text": "x"}], dry_run=True)
+def test_vault_edit_no_change_does_not_consult_guards(vault_dir, seen):
     vault_edit("test-note.md", [{"old_text": "test note", "new_text": "test note"}])
+    vault_edit("test-note.md", [{"old_text": "test note", "new_text": "x"}, {"old_text": "nowhere", "new_text": "y"}], dry_run=True)
     assert seen == []
+
+
+def test_vault_edit_dry_run_consults_guards_with_the_previewed_content(vault_dir, seen):
+    before = (vault_dir / "test-note.md").read_text()
+    vault_edit("test-note.md", [{"old_text": "test note", "new_text": "x"}], dry_run=True)
+    assert seen == [("updated", "test-note.md", before.replace("test note", "x"))]
+    assert (vault_dir / "test-note.md").read_text() == before
+
+
+def test_refused_vault_edit_dry_run_reports_what_the_apply_would(vault_dir, refuse_all):
+    before = (vault_dir / "test-note.md").read_text()
+    resp = json.loads(vault_edit("test-note.md", [{"old_text": "test note", "new_text": "x"}], dry_run=True))
+    _assert_rejected(resp, "updated")
+    assert resp["dry_run"] is True and resp["changed"] is False
+    assert (vault_dir / "test-note.md").read_text() == before
+    assert refuse_all == []
 
 
 def test_vault_append_passes_full_new_content(vault_dir, seen):
@@ -259,10 +275,14 @@ def test_no_guards_is_byte_identical(vault_dir):
     assert resp == {"path": "new.md", "created": True, "size": 1}
 
 
-def test_vault_move_dry_run_does_not_consult_guards(vault_dir, seen):
+def test_vault_move_dry_run_consults_guards_and_moves_nothing(vault_dir, seen):
     (vault_dir / "linker.md").write_text("See [[test-note]].\n", encoding="utf-8")
-    vault_move("test-note.md", "moved/test-note.md", dry_run=True)
-    assert seen == []
+    resp = json.loads(vault_move("test-note.md", "moved/renamed.md", dry_run=True))
+    assert [(op, path) for op, path, _ in seen] == [("moved", "moved/renamed.md"), ("updated", "linker.md")]
+    assert seen[1][2] == "See [[renamed]].\n"
+    assert resp["dry_run"] is True and resp["moved"] is False
+    assert (vault_dir / "test-note.md").exists() and not (vault_dir / "moved").exists()
+    assert (vault_dir / "linker.md").read_text(encoding="utf-8") == "See [[test-note]].\n"
 
 
 def test_move_link_rewrite_consults_guards_per_file(vault_dir, seen):
@@ -271,33 +291,97 @@ def test_move_link_rewrite_consults_guards_per_file(vault_dir, seen):
     assert ("updated", "linker.md", "See [[renamed]].\n") in seen
 
 
-def test_refused_link_rewrite_keeps_the_move_and_reports_the_file(vault_dir):
-    """A guard refusing a rewrite costs that file only: the move stands, the file is untouched."""
+@pytest.fixture
+def refuse_linker():
+    """A guard refusing any write to linker.md; plus a write-event capture."""
     write_guards._write_guards.clear()
     write_events._write_listeners.clear()
+    calls = []
 
     def guard(intent):
+        calls.append((intent.operation, intent.path))
         if intent.path == "linker.md":
             raise WriteRejected({"reason": "protected"})
+        return ["looked"]
 
     write_guards.register_write_guard(guard)
     events = []
     write_events.register_write_listener(lambda op, paths: events.append((op, paths)))
+    yield calls, events
+    write_guards._write_guards.clear()
+    write_events._write_listeners.clear()
+
+
+def test_a_refused_link_rewrite_refuses_the_whole_move(vault_dir, refuse_linker):
+    """Option (b): half a rename, links left on the old path, is worse than none."""
+    calls, events = refuse_linker
+    (vault_dir / "linker.md").write_text("See [[test-note]].\n", encoding="utf-8")
+    (vault_dir / "other.md").write_text("Also [[test-note]].\n", encoding="utf-8")
+    resp = json.loads(vault_move("test-note.md", "moved/renamed.md"))
+
+    assert resp["moved"] is False and resp["rejected"] is True
+    assert resp["path"] == "moved/renamed.md" and "nothing was moved" in resp["error"]
+    assert resp["links"]["refused"] == [{"error": "protected", "path": "linker.md", "rejected": True, "reason": "protected"}]
+    assert resp["warnings"] == ["looked"]  # the move's own approval
+    assert (vault_dir / "test-note.md").exists() and not (vault_dir / "moved").exists()
+    assert (vault_dir / "linker.md").read_text(encoding="utf-8") == "See [[test-note]].\n"
+    assert (vault_dir / "other.md").read_text(encoding="utf-8") == "Also [[test-note]].\n"
+    assert events == []
+
+
+def test_a_refused_link_rewrite_refuses_the_dry_run_too(vault_dir, refuse_linker):
+    (vault_dir / "linker.md").write_text("See [[test-note]].\n", encoding="utf-8")
+    resp = json.loads(vault_move("test-note.md", "moved/renamed.md", dry_run=True))
+    assert resp["rejected"] is True and resp["dry_run"] is True and resp["moved"] is False
+    assert [r["path"] for r in resp["links"]["refused"]] == ["linker.md"]
+
+
+def test_a_move_puts_each_rewrite_to_the_guards_once(vault_dir, seen):
+    (vault_dir / "linker.md").write_text("See [[test-note]].\n", encoding="utf-8")
+    resp = json.loads(vault_move("test-note.md", "moved/renamed.md"))
+    assert resp["moved"] is True and resp["links"]["files"] == ["linker.md"]
+    assert [(op, path) for op, path, _ in seen] == [("moved", "moved/renamed.md"), ("updated", "linker.md")]
+    assert (vault_dir / "linker.md").read_text(encoding="utf-8") == "See [[renamed]].\n"
+
+
+def test_a_rewrite_that_changed_since_the_check_is_put_to_the_guards_again(vault_dir):
+    """The pre-approval covers the exact write approved; a file edited in between is asked afresh."""
+    write_guards._write_guards.clear()
+    linker = vault_dir / "linker.md"
+    linker.write_text("See [[test-note]].\n", encoding="utf-8")
+    calls = []
+
+    def guard(intent):
+        calls.append((intent.operation, intent.path, intent.content))
+        if intent.path != "linker.md":
+            return None
+        if len([c for c in calls if c[1] == "linker.md"]) == 1:
+            # Another writer edits the file between the check and the move (test-only side effect).
+            linker.write_text("Edited. See [[test-note]].\n", encoding="utf-8")
+            return None
+        raise WriteRejected("changed since the check")
+
+    write_guards.register_write_guard(guard)
     try:
-        (vault_dir / "linker.md").write_text("See [[test-note]].\n", encoding="utf-8")
         resp = json.loads(vault_move("test-note.md", "moved/renamed.md"))
     finally:
         write_guards._write_guards.clear()
-        write_events._write_listeners.clear()
 
     assert resp["moved"] is True
-    assert (vault_dir / "moved/renamed.md").exists()
-    assert (vault_dir / "linker.md").read_text(encoding="utf-8") == "See [[test-note]].\n"
-    failed = resp["links"]["failed"]
-    assert failed == [{"error": "protected", "path": "linker.md", "rejected": True, "reason": "protected"}]
-    assert "linker.md" not in resp["links"]["files"]
-    assert ("moved", ["test-note.md", "moved/renamed.md"]) in events
-    assert not any(op == "updated" and "linker.md" in paths for op, paths in events)
+    assert [c[2] for c in calls if c[1] == "linker.md"] == ["See [[renamed]].\n", "Edited. See [[renamed]].\n"]
+    assert [f["path"] for f in resp["links"]["failed"]] == ["linker.md"]
+    assert linker.read_text(encoding="utf-8") == "Edited. See [[test-note]].\n"
+
+
+def test_a_rewrite_of_a_file_moving_with_the_move_names_its_new_path(vault_dir, seen):
+    (vault_dir / "Folder").mkdir()
+    (vault_dir / "Folder" / "a.md").write_text("See [[b]].\n", encoding="utf-8")
+    (vault_dir / "Folder" / "b.md").write_text("b\n", encoding="utf-8")
+    (vault_dir / "outside.md").write_text("See [[Folder/b]].\n", encoding="utf-8")
+    resp = json.loads(vault_move("Folder", "Renamed"))
+    assert resp["moved"] is True
+    assert ("updated", "outside.md", "See [[Renamed/b]].\n") in seen
+    assert seen[0][:2] == ("moved", "Renamed")
 
 
 def test_vault_delete_passes_path_and_none(vault_dir, seen):
@@ -482,30 +566,35 @@ def test_returning_false_refuses_the_write(vault_dir):
 
 # --- coverage: no write path skips the guards ---
 
-def test_every_function_that_writes_the_vault_consults_the_guards():
-    """A new writer that forgets _guard_write would silently break fail-closed; catch it here."""
+def test_every_vault_write_primitive_consults_the_guards():
+    """Guards live in the shared write layer; a primitive that skips them breaks fail-closed."""
     import ast
-    from pathlib import Path as _Path
+    import inspect
 
-    import obsidian_vault_mcp
+    from obsidian_vault_mcp import vault
+
+    tree = ast.parse(inspect.getsource(vault))
+    functions = {fn.name: fn for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)}
+
+    def calls(fn):
+        return {
+            n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", None)
+            for n in ast.walk(fn) if isinstance(n, ast.Call)
+        }
 
     primitives = {"write_file_atomic", "write_bytes_atomic", "write_file_from_path_atomic", "move_path", "delete_path"}
-    root = _Path(obsidian_vault_mcp.__file__).parent
-    unguarded = []
-    for file in root.rglob("*.py"):
-        if file.name == "vault.py":  # where the primitives live
-            continue
-        for fn in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
-            if not isinstance(fn, ast.FunctionDef):
-                continue
-            called = {
-                n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", None)
-                for n in ast.walk(fn) if isinstance(n, ast.Call)
-            }
-            if called & primitives and "_guard_write" not in called:
-                unguarded.append(f"{file.relative_to(root)}:{fn.name}")
-    assert unguarded == []
+    assert {name for name in primitives if "_guard_write" not in calls(functions[name])} == set()
+    # The unguarded placement is reached only through a guarded primitive.
+    placers = {name for name, fn in functions.items() if "_place_atomic" in calls(fn)}
+    assert placers <= primitives
+    # And nothing outside vault.py places a file in the vault by hand.
+    import obsidian_vault_mcp
+    from pathlib import Path as _Path
 
+    root = _Path(obsidian_vault_mcp.__file__).parent
+    for file in root.rglob("*.py"):
+        if file.name != "vault.py":
+            assert "_place_atomic" not in file.read_text(encoding="utf-8"), file
 
 
 # --- adversarial regressions ---
@@ -542,10 +631,13 @@ def test_a_raced_binary_create_says_retry(vault_dir):
     write_guards._write_guards.clear()
     write_guards.register_write_guard(guard)
     try:
-        resp = json.loads(vault_write_binary("r.png", PNG_1X1, "image/png"))
+        resp = json.loads(vault_write_binary("r.png", PNG_1X1, "image/png", overwrite=True))
+        create_only = json.loads(vault_write_binary("r2.png", PNG_1X1, "image/png"))
     finally:
         write_guards._write_guards.clear()
     assert "retry" in resp["error"] and (vault_dir / "r.png").read_bytes() == b"other"
+    # Create-only was asked for, and the file exists: say so, as vault_write does.
+    assert "already exists" in create_only["error"] and (vault_dir / "r2.png").read_bytes() == b"other"
 
 
 def test_guarded_creates_work_without_hardlinks(vault_dir, seen, monkeypatch):

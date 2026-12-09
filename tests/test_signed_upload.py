@@ -371,7 +371,6 @@ def test_guard_refusal_writes_nothing_fires_nothing_and_does_not_burn_the_url(va
     write_events.register_write_listener(lambda op, paths: events.append((op, paths)))
 
     def guard(intent):
-        op, path, content = intent.operation, intent.path, intent.content
         raise WriteRejected({"reason": "no scans"})
 
     write_guards._write_guards.clear()
