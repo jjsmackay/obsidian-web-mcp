@@ -31,6 +31,12 @@ would any dependency. `build_app()` includes a best-effort FOOTGUN check that fa
 closed if an extension's `register_routes` adds a route on an auth-exempt path (so
 an honest mistake can't silently expose an unauthenticated endpoint), but that is a
 guardrail for accidents, not a security boundary against a hostile extension.
+
+Write guards are the same: a POLICY check that runs inside this fully-trusted code,
+not a security boundary. Anything that can register a guard can already write the
+vault directly. A guard must be free of side effects, because it is consulted for
+writes that then don't happen (dry runs, a move refused over another file's link
+rewrite), and it must not log note content.
 """
 
 from __future__ import annotations
