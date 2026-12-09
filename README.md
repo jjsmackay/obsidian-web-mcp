@@ -586,8 +586,9 @@ Two things worth knowing:
     (`"created"`/`"updated"`/`"moved"`/`"deleted"`), `path` (canonical: symlinks resolved;
     on a case-insensitive filesystem compare casefolded), `content` and `source` (a move's
     canonical source). `content` is the full resulting text, or the bytes of a binary write,
-    or a signed upload's staged file as a `Path`; for a move, the source text of a `.md` and
-    `None` otherwise; `None` for a delete. It is never text a content extractor produced.
+    or a signed upload's staged file as a `Path`; for a move landing or leaving a `.md`, the
+    source's text, or the source file's `Path` when it doesn't read as a note (a binary
+    renamed to `.md`, say); `None` for a directory move, any other move and a delete. It is never text a content extractor produced.
   - *The state on disk.* When a guard runs nothing has changed: the file at `path` still
     holds its old content for `"updated"` and is absent for `"created"`; a moved file is
     still at `source`. A guard can read the old note to tell a write that breaks it from one

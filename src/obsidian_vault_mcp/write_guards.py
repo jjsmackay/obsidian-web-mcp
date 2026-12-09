@@ -63,9 +63,11 @@ class WriteIntent:
     path:      vault-relative and canonical (symlinks resolved): where the write lands; for
                a delete, what is deleted.
     content:   the full resulting text, or bytes for a binary write; the source text for a
-               moved ``.md``; a signed upload's staged file as a ``Path`` (outside the
-               vault), so a large upload is not loaded into memory; ``None`` for a delete
-               and any other move. Never text a content extractor produced for a binary.
+               moved ``.md``, or the source file's absolute ``Path`` when it does not read
+               as a note (a binary renamed to ``.md``, say); a signed upload's staged file
+               as a ``Path`` (outside the vault), so a large upload is not loaded into
+               memory; ``None`` for a delete, a directory move and any other move. Never
+               text a content extractor produced for a binary.
     source:    for "moved", the canonical source path; otherwise ``None``.
 
     When a guard runs, nothing has changed on disk: the file at ``path`` still holds its
@@ -181,8 +183,11 @@ def run_write_guards(intent: WriteIntent) -> list[str]:
         try:
             result = guard(intent)
         except WriteRejected as e:
-            e.warnings = warnings + e.warnings
-            raise
+            if not warnings:
+                raise
+            # A new exception, not e with warnings added: a guard may raise one prebuilt
+            # instance every time, and these warnings belong to this write alone.
+            raise WriteRejected(e.payload, warnings + e.warnings) from e
         except Exception as e:
             raise _refuse(guard, intent, type(e).__name__, warnings) from e
         if result is None:

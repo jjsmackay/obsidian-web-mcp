@@ -26,6 +26,8 @@ def parse_frontmatter(text: str) -> dict | None:
     index then drops. The index reads files as UTF-8 text, as here; values come back as
     python-frontmatter (PyYAML) types, e.g. a bare date is a ``datetime.date``.
     """
+    # The index reads with universal newlines; a guard's text arrives as written.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     try:
         return dict(frontmatter.loads(text).metadata)
     except Exception:

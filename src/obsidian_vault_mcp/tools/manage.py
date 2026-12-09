@@ -46,29 +46,31 @@ def vault_list(
         return dumps({"error": str(e)})
 
 
-def _consult_move(source: str, destination: str, rewrites: dict) -> tuple[WriteIntent, dict]:
+def _consult_move(source: str, destination: str, rewrites: dict) -> tuple[WriteIntent, dict, dict]:
     """Put a move, and every link rewrite it will make, to the write guards before it lands.
 
     ``rewrites`` maps each file a rewrite will change, by its post-move path, to its new
     text (from a dry run of update_links_for_move). A refused rewrite refuses the whole
     move: half a rename, with links left pointing at the old path, is worse than none.
 
-    Returns the move's intent and every approved intent with its warnings, for
-    ``_preapproved``. Raises WriteRejected for the move itself, or _RewritesRefused
-    listing each refused rewrite.
+    Returns the move's intent; every approved intent with its warnings, for
+    ``_preapproved``; and each rewrite's warnings keyed like ``rewrites`` (the walk's
+    path, as the summary's ``diffs`` and ``files`` are). Raises WriteRejected for the move
+    itself, or _RewritesRefused listing each refused rewrite.
     """
     move = _intent(destination, moved_content(source, destination), operation="moved", source=source)
     approved = {move: run_write_guards(move)}
+    by_rel = {}
     refused = []
     for rel, text in rewrites.items():
         intent = _intent(rel, text, operation="updated")
         try:
-            approved[intent] = run_write_guards(intent)
+            approved[intent] = by_rel[rel] = run_write_guards(intent)
         except WriteRejected as e:
             refused.append(e.response(rel))
     if refused:
         raise _RewritesRefused(refused, approved[move])
-    return move, approved
+    return move, approved, {rel: w for rel, w in by_rel.items() if w}
 
 
 class _RewritesRefused(WriteRejected):
@@ -105,12 +107,16 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
             preview = update_links_for_move(source, destination, dry_run=True, contents=rewrites)
             warnings = []
             if rewrites is not None:
-                move, approved = _consult_move(source, destination, rewrites)
-                warnings = approved.pop(move)
-                link_warnings = {intent.path: w for intent, w in approved.items() if w}
+                if preview.get("error"):
+                    # The preview stopped short, so some rewrites went unchecked; a guard
+                    # refusing one after the move lands would leave half a rename.
+                    raise WriteRejected(
+                        f"links could not be checked before the move ({preview['error']}); nothing was moved"
+                    )
+                move, approved, link_warnings = _consult_move(source, destination, rewrites)
+                warnings = approved[move]
                 if link_warnings:
                     preview["warnings"] = link_warnings
-                approved[move] = warnings
             if dry_run:
                 return dumps(_with_warnings({
                     "source": source,
